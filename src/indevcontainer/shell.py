@@ -752,7 +752,11 @@ class ContainerExec:
     remote_cli_dir: str | None = None
 
 
-def prepare_container_exec(path: str) -> ContainerExec | None:
+def prepare_container_exec(
+    path: str,
+    *,
+    require_tty: bool = True,
+) -> ContainerExec | None:
     """Resolve everything ``docker exec`` needs for the devcontainer at *path*.
 
     Mirrors the container-discovery flow used by ``idc shell``: detects
@@ -826,7 +830,7 @@ def prepare_container_exec(path: str) -> ContainerExec | None:
             )
         return None
 
-    if not is_interactive:
+    if require_tty and not is_interactive:
         # state == "running" but no TTY — caller wanted an interactive exec.
         print(
             "idc: this command requires an interactive terminal",

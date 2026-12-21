@@ -19,6 +19,9 @@ uv tool uninstall dcode
 ## 🔧 Quick start
 
 ```bash
+# Scaffold a default devcontainer for the current repo
+idc init
+
 # Open current folder in VS Code via its devcontainer (was: dcode .)
 idc code .
 
@@ -32,7 +35,11 @@ idc code -i .
 idc shell
 
 # Run the GitHub Copilot CLI inside the running devcontainer
-idc copilot --yolo --resume
+idc copilot update && idc copilot --yolo
+
+# Run any other command inside the running devcontainer (claude, uv, just, rg, ...)
+idc claude
+idc uv run pytest
 ```
 
 If the folder has no `.devcontainer/devcontainer.json`, `idc code` falls back to plain `code <path>`.
@@ -42,6 +49,25 @@ If the folder has no `.devcontainer/devcontainer.json`, `idc code` falls back to
 ### `idc code [-i] <path>`
 
 Open `<path>` (default: current directory) in VS Code via the configured devcontainer. Exit code is forwarded from the spawned editor.
+
+### `idc init [<path>] [--kit KIT ...] [--no-kits] [--force] [--no-open]`
+
+Check whether `<path>` (default: current directory; resolves git worktrees to their main repo) already has a devcontainer configuration. If not, interactively prompt for optional dev language kits via an arrow-key checkbox menu and create `.devcontainer/devcontainer.json` using `mcr.microsoft.com/devcontainers/base:noble` with default tools (`just`, `ripgrep`, `copilot-cli`, `copilot-persistence`, `shell-history`).
+
+Available language kits (`--kit` is repeatable for non-interactive use):
+
+- `python` — `ghcr.io/jsburckhardt/devcontainer-features/uv:1`, plus `.devcontainer/instructions/python-uv.instructions.md` wired into both VS Code (`chat.instructionsFilesLocations`) and Copilot CLI (`COPILOT_CUSTOM_INSTRUCTIONS_DIRS`) so agents use `uv` instead of system `python`/`python3`.
+- `node` — `ghcr.io/devcontainers/features/node:1`
+- `dotnet` — `ghcr.io/devcontainers/features/dotnet:2`
+- `go` — `ghcr.io/devcontainers/features/go:1`
+- `rust` — `ghcr.io/devcontainers/features/rust:1`
+
+```bash
+idc init                               # interactive kit picker + open/start prompt
+idc init --kit python --kit node       # non-interactive with specific kits
+idc init --no-kits                     # base image + default extras only
+idc init --force                       # overwrite existing .devcontainer/devcontainer.json
+```
 
 ### `idc shell <path>`
 
@@ -102,16 +128,30 @@ Shares container resolution with `idc shell` (auto-build, auto-start prompts).
 
 ```bash
 idc copilot                          # current directory, no copilot args
+idc copilot update && idc copilot --yolo  # update & launch in cwd
 idc copilot --yolo --resume          # cwd; --yolo and --resume go to copilot
 idc copilot ./my-project --resume    # explicit path; --resume goes to copilot
 idc copilot . -- --some-flag         # explicit `--` separator (rarely needed)
-idc copilot -- weird-positional      # escape hatch: first forwarded arg
-                                     # would otherwise be parsed as the path
+idc copilot -- my-dir                # escape hatch if a subcommand matches a
+                                     # local directory name
 ```
 
-The first non-flag argument (if any) is the project path; everything else is forwarded verbatim to `copilot` inside the container. Use `--` if the first forwarded token would otherwise look like a path.
+The first argument is treated as the project path only if it looks like a path (`.`, `..`, starts with `./`, `../`, `/`, `~`, or names an existing directory); everything else — including `copilot` subcommands like `update` or `plugin` — is forwarded verbatim to `copilot` inside the container. Use `--` to disambiguate when needed.
 
 `copilot` must be installed inside the container — `idc copilot` does a fast `command -v copilot` probe first and fails with a hint if it's missing. Add it via a devcontainer Feature, or install it inside the container (for example, `npm install -g @github/copilot`).
+
+### `idc <command> [args...]` (run any command in the container)
+
+Any first token that is not one of the built-in subcommands (`code`, `init`, `shell`, `copilot`, `doctor`, `update`) runs directly inside the current directory's devcontainer via `docker exec` — sharing container discovery, auto-build/start, user/workdir resolution, SSH forwarding, and host-browser passthrough:
+
+```bash
+idc claude                           # run Claude Code in the container
+idc uv run pytest                    # run tests in the container
+idc rg TODO | head                   # pipes work cleanly (TTY gated on isatty)
+idc sh -c "copilot update && copilot --yolo"  # chain inside one exec
+idc -- update                        # escape hatch for a command colliding with
+                                     # a reserved idc subcommand
+```
 
 ### Auto-build: starting a brand-new devcontainer
 
@@ -205,9 +245,9 @@ Common errors:
 
 ### Naming-collision workaround
 
-`code`, `shell`, `copilot`, `doctor`, and `update` are subcommands, so
-`idc code`, `idc shell`, etc. always invoke them. To open a folder literally
-named `shell`, `doctor`, or `update`, prefix the path with `./`:
+`code`, `init`, `shell`, `copilot`, `doctor`, and `update` are subcommands, so
+`idc code`, `idc init`, `idc shell`, etc. always invoke them. To open a folder literally
+named `init`, `shell`, `doctor`, or `update`, prefix the path with `./`:
 
 ```bash
 idc code ./shell

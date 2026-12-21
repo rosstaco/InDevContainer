@@ -1,15 +1,20 @@
 """``idc`` CLI entrypoint.
 
-Five subcommands; no top-level positional, so naming-collision workarounds
-aren't needed any more (every command name is a literal first argv token).
+Six built-in subcommands, plus generic container command passthrough:
 
 * ``idc code [-i] <path>`` — open *path* in VS Code via its devcontainer.
+* ``idc init [<path>] [--kit KIT ...] [--no-kits] [--force] [--no-open]`` —
+  scaffold a default devcontainer for a repository.
 * ``idc shell <path> [--shell EXE] [-i]`` — exec an interactive shell in
   the running devcontainer.
-* ``idc copilot <path> [-- copilot args...]`` — exec the GitHub Copilot
+* ``idc copilot [<path>] [copilot args...]`` — exec the GitHub Copilot
   CLI inside the running devcontainer.
 * ``idc doctor [<path>]`` — diagnose the local environment.
 * ``idc update [--check]`` — upgrade idc via ``uv tool``.
+* ``idc <command> [args...]`` — any non-reserved command runs directly
+  inside the current directory's devcontainer (e.g. ``idc claude``,
+  ``idc uv run pytest``). Use ``idc -- <command> [args...]`` to run a
+  command whose name collides with a built-in subcommand.
 
 Bare ``idc`` prints help and exits 0.
 """
@@ -17,23 +22,28 @@ Bare ``idc`` prints help and exits 0.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from indevcontainer.core import run_code
 from indevcontainer.doctor import run_doctor
+from indevcontainer.init import KIT_CHOICES
 from indevcontainer.update import run_update, run_update_check
+
+RESERVED_COMMANDS = frozenset({"code", "init", "shell", "copilot", "doctor", "update"})
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="idc",
         description=(
-            "Run code, shells, and the Copilot CLI in a VS Code devcontainer.\n"
+            "Run code, shells, Copilot CLI, or any command in a VS Code devcontainer.\n"
             "\n"
-            "All actions are subcommands. To open a folder literally named "
-            "'code', 'shell', 'copilot', 'doctor', or 'update', run "
-            "`idc code ./<name>`."
+            "Built-in subcommands: code, init, shell, copilot, doctor, update.\n"
+            "Any other command runs directly inside the current directory's devcontainer\n"
+            "(e.g. `idc claude`, `idc uv run pytest`, `idc -- update`).\n"
+            "To open a folder literally named like a subcommand, run `idc code ./<name>`."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -61,6 +71,54 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".",
         metavar="path",
         help="folder to open (default: current directory)",
+    )
+
+    p_init = subparsers.add_parser(
+        "init",
+        help="create a default devcontainer for a repository",
+        description=(
+            "Check if a devcontainer exists in `path` (default: current "
+            "directory) and, if not, create a default "
+            ".devcontainer/devcontainer.json with optional dev language kits."
+        ),
+    )
+    p_init.add_argument(
+        "init_path",
+        nargs="?",
+        default=".",
+        metavar="path",
+        help="repository folder (default: current directory)",
+    )
+    kit_group = p_init.add_mutually_exclusive_group()
+    kit_group.add_argument(
+        "--kit",
+        action="append",
+        dest="init_kits",
+        choices=KIT_CHOICES,
+        type=str.lower,
+        metavar="KIT",
+        help=(
+            "dev language kit to include (repeatable; choices: "
+            f"{', '.join(KIT_CHOICES)}); skips interactive selection"
+        ),
+    )
+    kit_group.add_argument(
+        "--no-kits",
+        action="store_true",
+        dest="init_no_kits",
+        help="create the base devcontainer without extra language kits",
+    )
+    p_init.add_argument(
+        "--force",
+        action="store_true",
+        dest="init_force",
+        help="overwrite an existing .devcontainer/devcontainer.json",
+    )
+    p_init.add_argument(
+        "--no-open",
+        action="store_true",
+        dest="init_no_open",
+        help="skip the post-init prompt to open or start the container",
     )
 
     p_shell = subparsers.add_parser(
@@ -168,21 +226,33 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_path_arg(token: str) -> bool:
+    """Return True if *token* looks like a filesystem path rather than a subcommand."""
+    if token in (".", "..") or token.startswith(("./", "../", "/", "~")):
+        return True
+    if os.sep != "/" and os.sep in token:
+        return True
+    return Path(token).is_dir()
+
+
 def _split_copilot_args(args: list[str]) -> tuple[str, list[str]]:
     """Split raw ``idc copilot`` argv into ``(path, forwarded_args)``.
 
-    The first non-flag token (if any) is treated as the project path;
-    everything else is forwarded verbatim to ``copilot`` inside the
-    container. A literal ``--`` separator is honored both at the start
-    (when the user wants to forward a leading non-flag arg that would
-    otherwise be parsed as the path) and between the path and the
-    forwarded args. The separator is stripped from the forwarded list.
+    The first argument is treated as the project path only when it looks
+    like a filesystem path (``"."``, ``".."``, starts with ``./`` / ``../``
+    / ``/`` / ``~``, or names an existing directory). Otherwise it is
+    forwarded verbatim to ``copilot`` inside the container — so subcommands
+    like ``idc copilot update`` work without requiring ``--``.
+
+    A literal ``--`` separator is honored both at the start (when the user
+    wants to forward a token that happens to match a local directory name)
+    and between the path and the forwarded args.
     """
     if not args:
         return (".", [])
     if args[0] == "--":
         return (".", args[1:])
-    if not args[0].startswith("-"):
+    if not args[0].startswith("-") and _is_path_arg(args[0]):
         path = args[0]
         rest = args[1:]
         if rest and rest[0] == "--":
@@ -194,9 +264,9 @@ def _split_copilot_args(args: list[str]) -> tuple[str, list[str]]:
 def main() -> None:
     raw = sys.argv[1:]
 
-    # Special-case `idc copilot` so flags like `--yolo` / `--resume` forward
-    # to the in-container `copilot` invocation without requiring an explicit
-    # `--` separator. argparse would otherwise reject unknown flags.
+    # Special-case `idc copilot` so flags like `--yolo` / `--resume` and
+    # subcommands like `update` forward to the in-container `copilot`
+    # invocation without requiring an explicit `--` separator.
     if raw[:1] == ["copilot"]:
         copilot_argv = raw[1:]
         if copilot_argv and copilot_argv[0] in ("-h", "--help"):
@@ -210,6 +280,24 @@ def main() -> None:
         path, extra_args = _split_copilot_args(copilot_argv)
         sys.exit(run_copilot(path, extra_args=extra_args))
 
+    # Generic container command passthrough: anything other than reserved idc
+    # subcommands (or top-level flags) runs directly inside the current
+    # directory's devcontainer. `--` is an escape hatch for commands whose
+    # name collides with a reserved subcommand (e.g. `idc -- update`).
+    if raw and raw[0] == "--":
+        command = raw[1:]
+        if not command:
+            print("idc: missing command after '--'", file=sys.stderr)
+            sys.exit(2)
+        from indevcontainer.exec_cmd import run_exec
+
+        sys.exit(run_exec(".", command))
+
+    if raw and raw[0] not in RESERVED_COMMANDS and not raw[0].startswith("-"):
+        from indevcontainer.exec_cmd import run_exec
+
+        sys.exit(run_exec(".", list(raw)))
+
     parser = _build_parser()
     args = parser.parse_args(raw)
 
@@ -220,6 +308,19 @@ def main() -> None:
     if args.command == "code":
         run_code(args.code_path, insiders=args.insiders)
         return
+
+    if args.command == "init":
+        from indevcontainer.init import run_init
+
+        sys.exit(
+            run_init(
+                args.init_path,
+                kits=args.init_kits,
+                no_kits=args.init_no_kits,
+                force=args.init_force,
+                no_open=args.init_no_open,
+            )
+        )
 
     if args.command == "shell":
         shell_override = args.shell_override
