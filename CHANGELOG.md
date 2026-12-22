@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/rosstaco/InDevContainer/compare/v1.1.0...v1.2.0) (2026-12-22)
+
+
+### Features
+
+* add idc init, container command passthrough, terminal forwarding, and clipboard bridge ([#23](https://github.com/rosstaco/InDevContainer/issues/23)) ([af149f5](https://github.com/rosstaco/InDevContainer/commit/af149f540968f2c87f2ff8e8abcd3ac63ad29e51))
+
 ## [1.1.0](https://github.com/rosstaco/InDevContainer/compare/v1.0.1...v1.1.0) (2026-06-30)
 
 
