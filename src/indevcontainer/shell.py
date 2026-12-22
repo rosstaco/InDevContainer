@@ -926,33 +926,27 @@ def _path_wrapper_argv(
     *,
     browser_helper: str | None,
     remote_cli_dir: str | None,
-    clipboard_shims: bool = False,
-    has_xauth: bool = False,
+    xauth_setup: bool = False,
 ) -> list[str] | None:
-    """Wrap *command* in ``sh -c`` to inject host bridges onto ``PATH``.
+    """Wrap *command* in ``sh -c`` to inject host bridges before exec'ing.
 
-    A fresh ``docker exec`` doesn't inherit VS Code's terminal ``PATH``, so we
-    prepend, in the container, at process start:
+    A fresh ``docker exec`` doesn't inherit VS Code's terminal ``PATH`` or a
+    host X11 authority file, so we set up, in the container, at process start:
 
     * an ``xdg-open`` shim (plus common aliases) that ``exec``s the VS Code
       browser helper in reusable ``${TMPDIR:-/tmp}/.idc-openers-<uid>``;
-    * ``wl-paste``, ``wl-copy``, ``xclip``, and ``.Xauthority`` in a fresh
-      private ``0700`` per-session directory (``mktemp -d``) when
-      ``clipboard_shims=True``, so secrets are never exposed via a predictable
-      path and shims never leak into non-clipboard sessions; and
+    * a private ``0700`` per-session ``.Xauthority`` file (when
+      ``xauth_setup=True``) from ``$IDC_XAUTH_OCTAL`` (then unsets the var);
     * VS Code's ``remote-cli`` dir so ``code`` resolves (callers that don't
       want it — e.g. ``idc copilot`` — pass ``remote_cli_dir=None``).
 
     Returns the ``["sh", "-c", <script>]`` argv tail, or ``None`` when there's
-    nothing to inject (so callers exec *command* directly). The wrapper is
-    POSIX ``sh`` regardless of the target shell, so the ``PATH`` export works
-    even when *command* is a shell with different syntax (fish/zsh).
+    nothing to inject (so callers exec *command* directly).
     """
     prepends: list[str] = []
     setup = ""
     if browser_helper:
         helper_q = shlex.quote(browser_helper)
-        # ${TMPDIR:-/tmp}/.idc-openers-<uid>: reusable browser-only shim dir.
         setup += (
             '__idc_d="${TMPDIR:-/tmp}/.idc-openers-$(id -u)"; '
             'mkdir -p "$__idc_d" && '
@@ -963,17 +957,16 @@ def _path_wrapper_argv(
             'ln -sf xdg-open "$__idc_d/$__a"; done; '
         )
         prepends.append('"$__idc_d"')
-    if clipboard_shims:
-        from indevcontainer.clipboard import clipboard_shim_setup
+    if xauth_setup:
+        from indevcontainer.clipboard import xauth_setup_snippet
 
-        setup += clipboard_shim_setup(has_xauth=has_xauth)
-        prepends.append('"$__idc_c"')
+        setup += xauth_setup_snippet()
     if remote_cli_dir:
         prepends.append(shlex.quote(remote_cli_dir))
-    if not prepends:
+    if not prepends and not setup:
         return None
-    path_expr = ":".join(prepends)
-    inner = f"{setup}export PATH={path_expr}:$PATH; exec {shlex.join(command)}"
+    path_prefix = f"export PATH={':'.join(prepends)}:$PATH; " if prepends else ""
+    inner = f"{setup}{path_prefix}exec {shlex.join(command)}"
     return ["sh", "-c", inner]
 
 
@@ -1035,8 +1028,7 @@ def run_shell(path: str, *, insiders: bool, shell_override: str | None) -> int:
         command,
         browser_helper=ctx.browser_helper,
         remote_cli_dir=ctx.remote_cli_dir,
-        clipboard_shims=bridge is not None,
-        has_xauth=bool(bridge.info.xauth_octal) if bridge is not None else False,
+        xauth_setup=bridge is not None,
     )
     argv.extend(wrapper if wrapper is not None else command)
 

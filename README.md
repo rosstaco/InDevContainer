@@ -129,11 +129,11 @@ Interactive `idc shell`, `idc copilot`, and `idc <command>` sessions also:
   the container.
 - **Bridge the host clipboard** on macOS and WSL2 (opt-in on native Linux via
   `IDC_CLIPBOARD_HOST=<addr>`; disable with `IDC_NO_CLIPBOARD=1`) via a
-  short-lived, token-authenticated loopback HTTP server + `wl-paste`/`wl-copy`/`xclip`
-  shims (for Claude Code and shell tools) and a `MIT-MAGIC-COOKIE-1`-authenticated
-  minimal X11 TCP clipboard server (for GitHub Copilot CLI's native clipboard
-  module) — enabling clipboard image paste (`Ctrl+V` / `Alt+V`) and `/copy`
-  directly from your host clipboard.
+  short-lived, `MIT-MAGIC-COOKIE-1`-authenticated minimal X11 TCP clipboard
+  server (`DISPLAY` + private `$XAUTHORITY` + `SSH_ASKPASS_REQUIRE=never`) —
+  enabling clipboard image paste (`Ctrl+V` / `Alt+V`) and `/copy` in GitHub
+  Copilot CLI out of the box (and in tools like Claude Code when `xclip` is
+  installed inside the container).
 
 ### `idc copilot [<path>] [copilot args...]`
 

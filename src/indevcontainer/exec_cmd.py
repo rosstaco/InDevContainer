@@ -94,8 +94,7 @@ def build_docker_exec_argv(
         command,
         browser_helper=ctx.browser_helper,
         remote_cli_dir=ctx.remote_cli_dir if include_remote_cli else None,
-        clipboard_shims=clipboard_info is not None,
-        has_xauth=bool(clipboard_info.xauth_octal) if clipboard_info is not None else False,
+        xauth_setup=clipboard_info is not None,
     )
     argv.extend(wrapper if wrapper is not None else command)
     return argv
