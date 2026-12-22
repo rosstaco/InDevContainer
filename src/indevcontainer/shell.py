@@ -926,16 +926,19 @@ def _path_wrapper_argv(
     *,
     browser_helper: str | None,
     remote_cli_dir: str | None,
+    clipboard_shims: bool = False,
+    xauth_setup: str = "",
 ) -> list[str] | None:
-    """Wrap *command* in ``sh -c`` to inject VS Code bridges onto ``PATH``.
+    """Wrap *command* in ``sh -c`` to inject host bridges onto ``PATH``.
 
     A fresh ``docker exec`` doesn't inherit VS Code's terminal ``PATH``, so we
     prepend, in the container, at process start:
 
     * an ``xdg-open`` shim (plus common aliases) that ``exec``s the VS Code
       browser helper — this rescues CLIs that call ``xdg-open`` directly and
-      ignore ``$BROWSER`` (e.g. Atlassian ``acli``), which neither VS Code nor
-      a plain ``$BROWSER`` export can forward; and
+      ignore ``$BROWSER`` (e.g. Atlassian ``acli``);
+    * ``wl-paste``, ``wl-copy``, and ``xclip`` shims backed by the per-session
+      host clipboard bridge (when ``clipboard_shims=True``); and
     * VS Code's ``remote-cli`` dir so ``code`` resolves (callers that don't
       want it — e.g. ``idc copilot`` — pass ``remote_cli_dir=None``).
 
@@ -946,21 +949,28 @@ def _path_wrapper_argv(
     """
     prepends: list[str] = []
     setup = ""
-    if browser_helper:
-        helper_q = shlex.quote(browser_helper)
+    if browser_helper or clipboard_shims:
         # ${TMPDIR:-/tmp}/.idc-openers-<uid>: deterministic + per-user so it's
-        # reused across shells and avoids cross-user permission clashes. The
-        # `&&` chain degrades gracefully — if it fails, PATH is still exported
-        # and exec still happens.
+        # reused across shells and avoids cross-user permission clashes.
         setup = (
             '__idc_d="${TMPDIR:-/tmp}/.idc-openers-$(id -u)"; '
-            'mkdir -p "$__idc_d" && '
-            "printf '#!/bin/sh\\nexec %s \"$@\"\\n' " + helper_q
-            + ' > "$__idc_d/xdg-open" && '
-            'chmod +x "$__idc_d/xdg-open" && '
-            "for __a in " + _BROWSER_SHIM_ALIASES + "; do "
-            'ln -sf xdg-open "$__idc_d/$__a"; done; '
+            'mkdir -p "$__idc_d"; '
         )
+        if browser_helper:
+            helper_q = shlex.quote(browser_helper)
+            setup += (
+                "printf '#!/bin/sh\\nexec %s \"$@\"\\n' " + helper_q
+                + ' > "$__idc_d/xdg-open" && '
+                'chmod +x "$__idc_d/xdg-open" && '
+                "for __a in " + _BROWSER_SHIM_ALIASES + "; do "
+                'ln -sf xdg-open "$__idc_d/$__a"; done; '
+            )
+        if clipboard_shims:
+            from indevcontainer.clipboard import clipboard_shim_setup
+
+            setup += clipboard_shim_setup()
+            if xauth_setup:
+                setup += xauth_setup
         prepends.append('"$__idc_d"')
     if remote_cli_dir:
         prepends.append(shlex.quote(remote_cli_dir))
@@ -975,9 +985,12 @@ def run_shell(path: str, *, insiders: bool, shell_override: str | None) -> int:
     """Open an interactive shell in the running devcontainer for ``path``.
 
     Returns an exit code suitable for ``sys.exit``. On success, replaces the
-    process via ``os.execvp`` (the explicit ``return 0`` is only reachable
-    when ``execvp`` is mocked in tests).
+    process via ``os.execvp`` (or supervises ``docker exec`` while the host
+    clipboard bridge is active).
     """
+    from indevcontainer.clipboard import start_clipboard_bridge
+    from indevcontainer.exec_cmd import forwarded_terminal_env, run_docker_with_bridge
+
     ctx = prepare_container_exec(path)
     if ctx is None:
         return 1
@@ -995,18 +1008,26 @@ def run_shell(path: str, *, insiders: bool, shell_override: str | None) -> int:
             shell_path = detect_login_shell(ctx.container_id, ctx.exec_user)
             resolved = ResolvedShell(path=shell_path)
 
+    interactive_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    bridge = start_clipboard_bridge(interactive_tty=interactive_tty)
+
     # Build argv.
     argv: list[str] = ["docker", "exec", "-it"]
     if ctx.exec_user:
         argv.extend(["-u", ctx.exec_user])
     if ctx.workdir:
         argv.extend(["-w", ctx.workdir])
+    for k, v in forwarded_terminal_env(interactive_tty=True):
+        argv.extend(["-e", f"{k}={v}"])
     if ctx.ssh_sock:
         argv.extend(["-e", f"SSH_AUTH_SOCK={ctx.ssh_sock}"])
     if ctx.vscode_ipc:
         argv.extend(["-e", f"VSCODE_IPC_HOOK_CLI={ctx.vscode_ipc}"])
     if ctx.browser_helper:
         argv.extend(["-e", f"BROWSER={ctx.browser_helper}"])
+    if bridge is not None:
+        for k, v in bridge.info.env_vars():
+            argv.extend(["-e", f"{k}={v}"])
     for k, v in resolved.env:
         argv.extend(["-e", f"{k}={v}"])
     argv.append(ctx.container_id)
@@ -1015,8 +1036,13 @@ def run_shell(path: str, *, insiders: bool, shell_override: str | None) -> int:
         command,
         browser_helper=ctx.browser_helper,
         remote_cli_dir=ctx.remote_cli_dir,
+        clipboard_shims=bridge is not None,
+        xauth_setup=bridge.info.xauth_setup if bridge is not None else "",
     )
     argv.extend(wrapper if wrapper is not None else command)
+
+    if bridge is not None:
+        return run_docker_with_bridge(argv, bridge)
 
     try:
         os.execvp("docker", argv)

@@ -12,7 +12,8 @@ import os
 import subprocess
 import sys
 
-from indevcontainer.exec_cmd import build_docker_exec_argv
+from indevcontainer.clipboard import start_clipboard_bridge
+from indevcontainer.exec_cmd import build_docker_exec_argv, run_docker_with_bridge
 from indevcontainer.shell import prepare_container_exec
 
 
@@ -59,14 +60,21 @@ def run_copilot(path: str, *, extra_args: list[str] | None = None) -> int:
         )
         return 127
 
-    # `code` (remote_cli_dir) is shell-only, but the xdg-open shim applies here
-    # too so browser logins from tools copilot runs reach the host browser.
+    interactive_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    bridge = start_clipboard_bridge(interactive_tty=interactive_tty)
+
+    # `code` (remote_cli_dir) is shell-only, but the xdg-open and clipboard
+    # shims apply here so browser logins and image paste reach the host.
     argv = build_docker_exec_argv(
         ctx,
         ["copilot", *(extra_args or [])],
         interactive_tty=True,
         include_remote_cli=False,
+        clipboard_info=bridge.info if bridge is not None else None,
     )
+
+    if bridge is not None:
+        return run_docker_with_bridge(argv, bridge)
 
     try:
         os.execvp("docker", argv)

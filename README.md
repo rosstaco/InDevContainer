@@ -121,6 +121,20 @@ VS Code's `remote-cli` directory to `PATH` so `code <file>` opens in the
 connected window. All of this needs VS Code connected; otherwise `idc` prints a
 one-line hint and continues without it.
 
+Interactive `idc shell`, `idc copilot`, and `idc <command>` sessions also:
+
+- **Forward host terminal capabilities** (`TERM`, `COLORTERM`, `TERM_PROGRAM`,
+  `TERM_PROGRAM_VERSION`, `KITTY_WINDOW_ID`, `WT_SESSION`, `NO_COLOR`) so
+  truecolor, inline Kitty/Sixel images, and Kitty keyboard shortcuts work inside
+  the container.
+- **Bridge the host clipboard** on macOS and WSL2 (opt-in on native Linux via
+  `IDC_CLIPBOARD_HOST=<addr>`; disable with `IDC_NO_CLIPBOARD=1`) via a
+  short-lived, token-authenticated loopback HTTP server + `wl-paste`/`wl-copy`/`xclip`
+  shims (for Claude Code and shell tools) and a `MIT-MAGIC-COOKIE-1`-authenticated
+  minimal X11 TCP clipboard server (for GitHub Copilot CLI's native clipboard
+  module) — enabling clipboard image paste (`Ctrl+V` / `Alt+V`) and `/copy`
+  directly from your host clipboard.
+
 ### `idc copilot [<path>] [copilot args...]`
 
 Exec the GitHub Copilot CLI (`copilot`) inside the project's running devcontainer.

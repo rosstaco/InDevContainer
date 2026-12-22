@@ -1,0 +1,218 @@
+"""Tests for the minimal pure-Python X11 TCP clipboard server."""
+
+from __future__ import annotations
+
+import socket
+import struct
+
+from indevcontainer.x11_clipboard import (
+    X11ClipboardServer,
+    _pad4,
+    _recv_exact,
+    build_xauthority_record,
+)
+
+
+class _FakeBackend:
+    def __init__(
+        self,
+        *,
+        targets: list[str] | None = None,
+        png: bytes | None = None,
+        text: bytes | None = None,
+    ) -> None:
+        self.targets = targets if targets is not None else []
+        self.png = png
+        self.text = text
+        self.written: list[bytes] = []
+
+    def read_targets(self) -> list[str]:
+        return list(self.targets)
+
+    def read_image_png(self) -> bytes | None:
+        return self.png
+
+    def read_text(self) -> bytes | None:
+        return self.text
+
+    def write_text(self, data: bytes) -> bool:
+        self.written.append(data)
+        self.text = data
+        return True
+
+
+def _x11_handshake(port: int, cookie: bytes, proto: bytes = b"MIT-MAGIC-COOKIE-1") -> tuple[socket.socket, int]:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    hdr = struct.pack("<BBHHHH2x", ord("l"), 0, 11, 0, len(proto), len(cookie))
+    sock.sendall(hdr + _pad4(proto) + _pad4(cookie))
+    reply_hdr = _recv_exact(sock, 8)
+    assert reply_hdr is not None
+    status, _extra, _maj, _min, body_words = struct.unpack("<BBHHH", reply_hdr)
+    body = _recv_exact(sock, body_words * 4)
+    assert body is not None
+    return sock, status
+
+
+def _intern_atom(sock: socket.socket, name: str) -> int:
+    raw = name.encode("latin1")
+    padded = _pad4(raw)
+    req_len = 2 + len(padded) // 4
+    sock.sendall(struct.pack("<BBHH2x", 16, 0, req_len, len(raw)) + padded)
+    reply = _recv_exact(sock, 32)
+    assert reply is not None
+    assert reply[0] == 1
+    return struct.unpack_from("<I", reply, 8)[0]
+
+
+def _get_property(sock: socket.socket, win: int, prop: int) -> tuple[int, int, bytes]:
+    sock.sendall(struct.pack("<BBHIIIII", 20, 0, 6, win, prop, 0, 0, 0x100000))
+    reply = _recv_exact(sock, 32)
+    assert reply is not None
+    assert reply[0] == 1
+    fmt = reply[1]
+    extra_words, prop_type, _bytes_after, value_len = struct.unpack_from("<IIII", reply, 4)
+    raw = _recv_exact(sock, extra_words * 4) if extra_words else b""
+    assert raw is not None
+    unit = fmt // 8 if fmt in (8, 16, 32) else 1
+    return prop_type, fmt, raw[: value_len * unit]
+
+
+class TestX11ClipboardServer:
+    def test_rejects_wrong_or_missing_cookie(self):
+        backend = _FakeBackend(targets=["image/png"], png=b"\x89PNG")
+        with X11ClipboardServer(backend) as srv:
+            s1, status1 = _x11_handshake(srv.port, b"\x00" * 16)
+            s1.close()
+            s2, status2 = _x11_handshake(srv.port, b"", proto=b"")
+            s2.close()
+
+        assert status1 == 0
+        assert status2 == 0
+
+    def test_change_property_emits_property_notify_timestamp(self):
+        backend = _FakeBackend()
+        with X11ClipboardServer(backend) as srv:
+            sock, status = _x11_handshake(srv.port, srv.cookie)
+            assert status == 1
+            try:
+                prop = _intern_atom(sock, "RCLIPBOARD")
+                # Zero-length ChangeProperty (opcode 18), as used by arboard/x11-clipboard
+                sock.sendall(struct.pack("<BBHIIIB3xI", 18, 0, 6, 0x00200000, prop, 31, 8, 0))
+                ev = _recv_exact(sock, 32)
+                assert ev is not None
+                assert ev[0] == 28  # PropertyNotify
+                win, atom, ts, state = struct.unpack_from("<IIIB", ev, 4)
+                assert win == 0x00200000
+                assert atom == prop
+                assert ts > 0
+                assert state == 0
+            finally:
+                sock.close()
+
+    def test_serves_targets_image_png_and_utf8_text(self):
+        png_bytes = b"\x89PNG\r\n\x1a\nhello-image-bytes"
+        backend = _FakeBackend(
+            targets=["TARGETS", "image/png", "UTF8_STRING"],
+            png=png_bytes,
+            text=b"hello from mac",
+        )
+        with X11ClipboardServer(backend) as srv:
+            sock, status = _x11_handshake(srv.port, srv.cookie)
+            assert status == 1
+            try:
+                win = 0x00200000
+                clipboard_atom = _intern_atom(sock, "CLIPBOARD")
+                targets_atom = _intern_atom(sock, "TARGETS")
+                png_atom = _intern_atom(sock, "image/png")
+                utf8_atom = _intern_atom(sock, "UTF8_STRING")
+                prop_atom = _intern_atom(sock, "PROPERTY")
+
+                # 1. ConvertSelection(TARGETS) -> SelectionNotify -> GetProperty
+                sock.sendall(
+                    struct.pack("<BBHIIIII", 24, 0, 6, win, clipboard_atom, targets_atom, prop_atom, 1)
+                )
+                ev = _recv_exact(sock, 32)
+                assert ev is not None and ev[0] == 31  # SelectionNotify
+                assert struct.unpack_from("<I", ev, 20)[0] == prop_atom
+                ptype, fmt, data = _get_property(sock, win, prop_atom)
+                assert ptype == 4  # ATOM
+                assert fmt == 32
+                atoms_returned = list(struct.unpack(f"<{len(data) // 4}I", data))
+                assert png_atom in atoms_returned
+                assert utf8_atom in atoms_returned
+
+                # 2. ConvertSelection(image/png) -> PNG bytes
+                sock.sendall(
+                    struct.pack("<BBHIIIII", 24, 0, 6, win, clipboard_atom, png_atom, prop_atom, 1)
+                )
+                ev2 = _recv_exact(sock, 32)
+                assert ev2 is not None and ev2[0] == 31
+                ptype2, fmt2, data2 = _get_property(sock, win, prop_atom)
+                assert ptype2 == png_atom
+                assert fmt2 == 8
+                assert data2 == png_bytes
+
+                # 3. ConvertSelection(UTF8_STRING) -> text bytes
+                sock.sendall(
+                    struct.pack("<BBHIIIII", 24, 0, 6, win, clipboard_atom, utf8_atom, prop_atom, 1)
+                )
+                ev3 = _recv_exact(sock, 32)
+                assert ev3 is not None and ev3[0] == 31
+                ptype3, fmt3, data3 = _get_property(sock, win, prop_atom)
+                assert ptype3 == utf8_atom
+                assert fmt3 == 8
+                assert data3 == b"hello from mac"
+            finally:
+                sock.close()
+
+    def test_set_selection_owner_pulls_written_text_to_host_backend(self):
+        backend = _FakeBackend()
+        with X11ClipboardServer(backend) as srv:
+            sock, status = _x11_handshake(srv.port, srv.cookie)
+            assert status == 1
+            try:
+                win = 0x00200000
+                clipboard_atom = _intern_atom(sock, "CLIPBOARD")
+                # SetSelectionOwner (opcode 22)
+                sock.sendall(struct.pack("<BBHIII", 22, 0, 4, win, clipboard_atom, 1))
+                # Server sends SelectionRequest (event code 30) asking for UTF8_STRING
+                ev = _recv_exact(sock, 32)
+                assert ev is not None and ev[0] == 30
+                _ts, owner, requestor, _sel, target, prop = struct.unpack_from("<IIIIII", ev, 4)
+                assert owner == win
+                # Client replies via ChangeProperty on requestor/prop
+                payload = b"copied from copilot"
+                padded = _pad4(payload)
+                sock.sendall(
+                    struct.pack(
+                        "<BBHIIIB3xI",
+                        18,
+                        0,
+                        6 + len(padded) // 4,
+                        requestor,
+                        prop,
+                        target,
+                        8,
+                        len(payload),
+                    )
+                    + padded
+                )
+                # Sync barrier via GetInputFocus (opcode 43) so server processes ChangeProperty
+                sock.sendall(struct.pack("<BBH", 43, 0, 1))
+                sync = _recv_exact(sock, 32)
+                assert sync is not None and sync[0] == 1
+            finally:
+                sock.close()
+
+        assert backend.written == [b"copied from copilot"]
+
+    def test_xauthority_record_uses_family_wild(self):
+        cookie = b"\x01\x02" * 8
+        rec = build_xauthority_record(42, cookie)
+        family, addr_len, num_len = struct.unpack_from(">HHH", rec, 0)
+        assert family == 0xFFFF
+        assert addr_len == 0
+        assert num_len == 2
+        assert b"42" in rec
+        assert b"MIT-MAGIC-COOKIE-1" in rec
+        assert rec.endswith(cookie)

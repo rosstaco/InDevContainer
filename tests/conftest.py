@@ -11,6 +11,31 @@ on ``sys.path`` because there is no ``__init__.py``).
 
 from pathlib import Path
 
+import pytest
+
+_HERMETIC_ENV_KEYS = (
+    "TERM",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "KITTY_WINDOW_ID",
+    "WT_SESSION",
+    "NO_COLOR",
+    "IDC_CLIPBOARD_HOST",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_terminal_and_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests hermetic regardless of the developer's terminal or OS.
+
+    Tests that specifically exercise terminal env forwarding or the host
+    clipboard bridge set or unset these variables explicitly.
+    """
+    for key in _HERMETIC_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("IDC_NO_CLIPBOARD", "1")
+
 
 def _make_worktree(tmp_path: Path, name: str = "pr-34") -> tuple[Path, Path]:
     """Create a fake main-repo + worktree layout and return (main_repo, worktree)."""

@@ -5,7 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-from indevcontainer.exec_cmd import build_docker_exec_argv, run_exec
+from indevcontainer.clipboard import ClipboardBridgeInfo
+from indevcontainer.exec_cmd import (
+    build_docker_exec_argv,
+    forwarded_terminal_env,
+    run_docker_with_bridge,
+    run_exec,
+)
 from indevcontainer.shell import ContainerExec, ContainerLookup, prepare_container_exec
 
 
@@ -62,6 +68,91 @@ class TestBuildDockerExecArgv:
         assert argv[-2] == "-c"
         assert argv[-1].endswith("exec claude --login")
         assert "/srv/remote-cli" not in argv[-1]
+
+    def test_forwards_terminal_capability_env_vars_on_tty_only(self):
+        ctx = _make_ctx(exec_user=None, workdir=None, ssh_sock=None)
+        host_env = {
+            "TERM": "xterm-ghostty",
+            "COLORTERM": "truecolor",
+            "TERM_PROGRAM": "ghostty",
+            "TERM_PROGRAM_VERSION": "1.1.0",
+            "KITTY_WINDOW_ID": "42",
+            "WT_SESSION": "wt-1",
+            "NO_COLOR": "1",
+            "UNRELATED_SECRET": "nope",
+        }
+
+        tty_argv = build_docker_exec_argv(
+            ctx, ["copilot"], interactive_tty=True, environ=host_env
+        )
+        for pair in (
+            "TERM=xterm-ghostty",
+            "COLORTERM=truecolor",
+            "TERM_PROGRAM=ghostty",
+            "TERM_PROGRAM_VERSION=1.1.0",
+            "KITTY_WINDOW_ID=42",
+            "WT_SESSION=wt-1",
+            "NO_COLOR=1",
+        ):
+            assert pair in tty_argv
+        assert not any("UNRELATED_SECRET" in a for a in tty_argv)
+
+        pipe_argv = build_docker_exec_argv(
+            ctx, ["rg", "foo"], interactive_tty=False, environ=host_env
+        )
+        assert "NO_COLOR=1" in pipe_argv
+        assert not any(a.startswith("COLORTERM=") for a in pipe_argv)
+        assert not any(a.startswith("TERM_PROGRAM=") for a in pipe_argv)
+
+    def test_clipboard_info_adds_env_and_shims(self):
+        ctx = _make_ctx(exec_user=None, workdir=None, ssh_sock=None)
+        clip = ClipboardBridgeInfo(
+            url="http://host.docker.internal:55555",
+            token="tok123",
+            display="host.docker.internal:42",
+            xauth_setup='export XAUTHORITY="$__idc_d/.Xauthority"; ',
+        )
+        argv = build_docker_exec_argv(
+            ctx, ["copilot"], interactive_tty=True, clipboard_info=clip, environ={}
+        )
+        assert "IDC_CLIPBOARD_URL=http://host.docker.internal:55555" in argv
+        assert "IDC_CLIPBOARD_TOKEN=tok123" in argv
+        assert "DISPLAY=host.docker.internal:42" in argv
+        assert "SSH_ASKPASS_REQUIRE=never" in argv
+        assert argv[-3] == "sh"
+        assert argv[-2] == "-c"
+        assert "wl-paste" in argv[-1]
+        assert "xclip" in argv[-1]
+        assert "XAUTHORITY" in argv[-1]
+        assert argv[-1].endswith("exec copilot")
+
+
+class TestForwardedTerminalEnv:
+    def test_skips_empty_values(self):
+        assert (
+            forwarded_terminal_env(
+                interactive_tty=True,
+                environ={"TERM": "", "COLORTERM": "truecolor"},
+            )
+            == [("COLORTERM", "truecolor")]
+        )
+
+
+class TestRunDockerWithBridge:
+    def test_runs_subprocess_and_closes_bridge(self):
+        closed = []
+
+        class _FakeBridge:
+            def close(self):
+                closed.append(True)
+
+        fake_proc = type("P", (), {"returncode": 0})()
+        with patch("indevcontainer.exec_cmd.subprocess.run", return_value=fake_proc) as m_run:
+            rc = run_docker_with_bridge(["docker", "exec", "-it", "cid", "copilot"], _FakeBridge())
+
+        assert rc == 0
+        m_run.assert_called_once_with(["docker", "exec", "-it", "cid", "copilot"], check=False)
+        assert closed == [True]
 
 
 class TestRunExec:
