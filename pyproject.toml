@@ -4,7 +4,7 @@ description = "Run code, shells, and the Copilot CLI in VS Code devcontainers fr
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["json5", "rich>=13.0"]
+dependencies = ["json5", "rich>=15.0.0"]
 dynamic = ["version"]
 
 [project.urls]
