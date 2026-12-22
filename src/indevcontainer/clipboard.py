@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import hmac
 import http.server
+import ipaddress
 import os
 import secrets
 import shutil
@@ -86,6 +87,12 @@ _WSL_IMAGE_PNG_PS = (
     "$ms = New-Object System.IO.MemoryStream; "
     "$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); "
     "[Convert]::ToBase64String($ms.ToArray()) }"
+)
+
+_WSL_TEXT_UTF8_PS = (
+    "$t = Get-Clipboard -Raw; "
+    "if ($null -ne $t) { "
+    "[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($t)) }"
 )
 
 
@@ -203,22 +210,30 @@ class WSLClipboardBackend:
     def read_text(self) -> bytes | None:
         try:
             proc = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                ["powershell.exe", "-NoProfile", "-Command", _WSL_TEXT_UTF8_PS],
                 capture_output=True,
+                text=True,
                 timeout=5,
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
-        if proc.returncode != 0 or not proc.stdout:
+        b64 = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not b64:
             return None
-        return proc.stdout
+        try:
+            return base64.b64decode(b64)
+        except ValueError:
+            return None
 
     def write_text(self, data: bytes) -> bool:
+        # clip.exe reads non-BOM stdin using the legacy Windows code page;
+        # BOM-marked UTF-16LE preserves Unicode (accents, CJK, emoji).
+        utf16le = b"\xff\xfe" + data.decode("utf-8", errors="replace").encode("utf-16-le")
         try:
             proc = subprocess.run(
                 ["clip.exe"],
-                input=data,
+                input=utf16le,
                 capture_output=True,
                 timeout=3,
                 check=False,
@@ -293,8 +308,19 @@ class LinuxClipboardBackend:
         return proc.returncode == 0
 
 
-def _detect_backend() -> tuple[ClipboardBackend, str] | None:
-    """Return ``(backend, container_host_addr)`` if clipboard bridging is supported."""
+def _linux_bind_host(container_host: str) -> str:
+    """Choose the listener bind address for an explicit Linux ``IDC_CLIPBOARD_HOST``."""
+    try:
+        ipaddress.ip_address(container_host)
+    except ValueError:
+        # Hostname (e.g. host.docker.internal mapped via --add-host): bind all
+        # interfaces; both HTTP and X11 listeners enforce per-session secrets.
+        return "0.0.0.0"
+    return container_host
+
+
+def _detect_backend() -> tuple[ClipboardBackend, str, str] | None:
+    """Return ``(backend, container_host, bind_host)`` if bridging is supported."""
     if os.environ.get("IDC_NO_CLIPBOARD", "").strip().lower() in ("1", "true", "yes"):
         return None
 
@@ -302,21 +328,31 @@ def _detect_backend() -> tuple[ClipboardBackend, str] | None:
 
     if sys.platform == "darwin":
         if shutil.which("osascript"):
-            return (MacOSClipboardBackend(), host_override or "host.docker.internal")
+            return (
+                MacOSClipboardBackend(),
+                host_override or "host.docker.internal",
+                "127.0.0.1",
+            )
         return None
 
     if is_wsl():
         if shutil.which("powershell.exe"):
-            return (WSLClipboardBackend(), host_override or "host.docker.internal")
+            return (
+                WSLClipboardBackend(),
+                host_override or "host.docker.internal",
+                "127.0.0.1",
+            )
         return None
 
     # Native Linux Docker containers do not resolve host.docker.internal by
-    # default without --add-host, so require explicit IDC_CLIPBOARD_HOST opt-in.
+    # default without --add-host, so require explicit IDC_CLIPBOARD_HOST opt-in
+    # and bind to the corresponding container-reachable interface.
     if sys.platform.startswith("linux") and host_override:
+        bind_host = _linux_bind_host(host_override)
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
-            return (LinuxClipboardBackend(use_wayland=True), host_override)
+            return (LinuxClipboardBackend(use_wayland=True), host_override, bind_host)
         if os.environ.get("DISPLAY") and shutil.which("xclip"):
-            return (LinuxClipboardBackend(use_wayland=False), host_override)
+            return (LinuxClipboardBackend(use_wayland=False), host_override, bind_host)
 
     return None
 
@@ -497,9 +533,13 @@ def start_clipboard_bridge(*, interactive_tty: bool) -> ClipboardBridge | None:
     detected = _detect_backend()
     if detected is None:
         return None
-    backend, container_host = detected
+    backend, container_host, bind_host = detected
     try:
-        return ClipboardBridge(backend, container_host=container_host).start()
+        return ClipboardBridge(
+            backend,
+            container_host=container_host,
+            bind_host=bind_host,
+        ).start()
     except OSError:
         return None
 

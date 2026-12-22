@@ -254,11 +254,12 @@ class TestStartClipboardBridge:
         ):
             detected = clipboard._detect_backend()
         assert detected is not None
-        backend, host = detected
+        backend, host, bind_host = detected
         assert isinstance(backend, clipboard.MacOSClipboardBackend)
         assert host == "host.docker.internal"
+        assert bind_host == "127.0.0.1"
 
-    def test_detect_backend_linux_requires_explicit_host_override(self, monkeypatch):
+    def test_detect_backend_linux_requires_explicit_host_override_and_binds_it(self, monkeypatch):
         monkeypatch.delenv("IDC_NO_CLIPBOARD", raising=False)
         monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
         with (
@@ -268,8 +269,38 @@ class TestStartClipboardBridge:
         ):
             assert clipboard._detect_backend() is None
             monkeypatch.setenv("IDC_CLIPBOARD_HOST", "172.17.0.1")
-            detected = clipboard._detect_backend()
-        assert detected is not None
-        backend, host = detected
+            detected_ip = clipboard._detect_backend()
+            monkeypatch.setenv("IDC_CLIPBOARD_HOST", "host.docker.internal")
+            detected_name = clipboard._detect_backend()
+        assert detected_ip is not None
+        backend, host, bind_host = detected_ip
         assert isinstance(backend, clipboard.LinuxClipboardBackend)
         assert host == "172.17.0.1"
+        assert bind_host == "172.17.0.1"
+        assert detected_name is not None
+        assert detected_name[1] == "host.docker.internal"
+        assert detected_name[2] == "0.0.0.0"
+
+
+class TestWSLClipboardEncoding:
+    def test_read_text_decodes_base64_utf8_without_extra_newline(self):
+        import base64
+
+        expected = "café 🚀 no-trailing-newline".encode()
+        fake_proc = type(
+            "P",
+            (),
+            {"returncode": 0, "stdout": base64.b64encode(expected).decode("ascii") + "\r\n"},
+        )()
+        with patch("indevcontainer.clipboard.subprocess.run", return_value=fake_proc):
+            result = clipboard.WSLClipboardBackend().read_text()
+        assert result == expected
+
+    def test_write_text_encodes_bom_utf16le_for_clip_exe(self):
+        text = "héllo 日本語 🚀"
+        fake_proc = type("P", (), {"returncode": 0})()
+        with patch("indevcontainer.clipboard.subprocess.run", return_value=fake_proc) as m_run:
+            ok = clipboard.WSLClipboardBackend().write_text(text.encode("utf-8"))
+        assert ok is True
+        sent = m_run.call_args.kwargs["input"]
+        assert sent == b"\xff\xfe" + text.encode("utf-16-le")

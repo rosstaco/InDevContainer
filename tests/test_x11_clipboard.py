@@ -206,6 +206,93 @@ class TestX11ClipboardServer:
 
         assert backend.written == [b"copied from copilot"]
 
+    def test_empty_selection_write_clears_host_clipboard(self):
+        backend = _FakeBackend(text=b"stale")
+        with X11ClipboardServer(backend) as srv:
+            sock, status = _x11_handshake(srv.port, srv.cookie)
+            assert status == 1
+            try:
+                win = 0x00200000
+                clipboard_atom = _intern_atom(sock, "CLIPBOARD")
+                sock.sendall(struct.pack("<BBHIII", 22, 0, 4, win, clipboard_atom, 1))
+                ev = _recv_exact(sock, 32)
+                assert ev is not None and ev[0] == 30
+                _ts, _owner, requestor, _sel, target, prop = struct.unpack_from("<IIIIII", ev, 4)
+                # Zero-length UTF8_STRING ChangeProperty clears the host clipboard.
+                sock.sendall(
+                    struct.pack("<BBHIIIB3xI", 18, 0, 6, requestor, prop, target, 8, 0)
+                )
+                sock.sendall(struct.pack("<BBH", 43, 0, 1))
+                sync = _recv_exact(sock, 32)
+                assert sync is not None and sync[0] == 1
+            finally:
+                sock.close()
+
+        assert backend.written == [b""]
+        assert backend.text == b""
+
+    def test_incr_chunked_selection_write_accumulates_before_writing(self):
+        backend = _FakeBackend()
+        with X11ClipboardServer(backend) as srv:
+            sock, status = _x11_handshake(srv.port, srv.cookie)
+            assert status == 1
+            try:
+                win = 0x00200000
+                clipboard_atom = _intern_atom(sock, "CLIPBOARD")
+                incr_atom = _intern_atom(sock, "INCR")
+                sock.sendall(struct.pack("<BBHIII", 22, 0, 4, win, clipboard_atom, 1))
+                ev = _recv_exact(sock, 32)
+                assert ev is not None and ev[0] == 30
+                _ts, _owner, requestor, _sel, target, prop = struct.unpack_from("<IIIIII", ev, 4)
+
+                # Step 1: announce INCR with 32-bit size hint (format=32, 1 item).
+                sock.sendall(
+                    struct.pack("<BBHIIIB3xII", 18, 0, 7, requestor, prop, incr_atom, 32, 1, 12)
+                )
+                ack1 = _recv_exact(sock, 32)
+                assert ack1 is not None and ack1[0] == 28 and ack1[16] == 1  # PropertyDelete
+                assert backend.written == []
+
+                # Step 2: send chunk 1 and chunk 2.
+                for chunk in (b"hello ", b"world!"):
+                    padded = _pad4(chunk)
+                    sock.sendall(
+                        struct.pack(
+                            "<BBHIIIB3xI",
+                            18,
+                            0,
+                            6 + len(padded) // 4,
+                            requestor,
+                            prop,
+                            target,
+                            8,
+                            len(chunk),
+                        )
+                        + padded
+                    )
+                    ack = _recv_exact(sock, 32)
+                    assert ack is not None and ack[0] == 28 and ack[16] == 1
+                    assert backend.written == []
+
+                # Step 3: send zero-length terminator chunk.
+                sock.sendall(
+                    struct.pack("<BBHIIIB3xI", 18, 0, 6, requestor, prop, target, 8, 0)
+                )
+                ack_end = _recv_exact(sock, 32)
+                assert ack_end is not None and ack_end[0] == 28 and ack_end[16] == 1
+            finally:
+                sock.close()
+
+        assert backend.written == [b"hello world!"]
+
+    def test_concurrent_servers_use_distinct_xauthority_files(self):
+        b1, b2 = _FakeBackend(), _FakeBackend()
+        with X11ClipboardServer(b1) as s1, X11ClipboardServer(b2) as s2:
+            assert s1.display_num != s2.display_num
+            assert f".Xauthority-{s1.display_num}" in s1.xauthority_setup_snippet()
+            assert f".Xauthority-{s2.display_num}" in s2.xauthority_setup_snippet()
+            assert s1.xauthority_setup_snippet() != s2.xauthority_setup_snippet()
+
     def test_xauthority_record_uses_family_wild(self):
         cookie = b"\x01\x02" * 8
         rec = build_xauthority_record(42, cookie)

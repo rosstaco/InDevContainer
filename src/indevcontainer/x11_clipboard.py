@@ -38,6 +38,7 @@ _ATOM_ATOM = 4
 _ATOM_STRING = 31
 
 _AUTH_PROTOCOL_NAME = b"MIT-MAGIC-COOKIE-1"
+_MAX_INCR_BYTES = 10 * 1024 * 1024  # 10 MiB cap for INCR clipboard writes
 
 _TEXT_TARGET_NAMES = frozenset(
     {
@@ -187,12 +188,13 @@ class X11ClipboardServer:
         return build_xauthority_record(self._display_num, self._cookie)
 
     def xauthority_setup_snippet(self) -> str:
-        """POSIX ``sh`` snippet writing ``$__idc_d/.Xauthority`` with mode 600."""
+        """POSIX ``sh`` snippet writing a per-session ``.Xauthority`` file (mode 600)."""
         octal = _encode_octal_printf(self.xauthority_bytes())
+        auth_file = f'"$__idc_d/.Xauthority-{self._display_num}"'
         return (
-            f"printf '{octal}' > \"$__idc_d/.Xauthority\" && "
-            'chmod 600 "$__idc_d/.Xauthority" && '
-            'export XAUTHORITY="$__idc_d/.Xauthority"; '
+            f"(umask 077 && printf '{octal}' > {auth_file}) && "
+            f"chmod 600 {auth_file} && "
+            f"export XAUTHORITY={auth_file}; "
         )
 
     @staticmethod
@@ -354,7 +356,11 @@ class X11ClipboardServer:
             seq = 0
             clipboard_atom = self._atoms.intern("CLIPBOARD")
             utf8_atom = self._atoms.intern("UTF8_STRING")
+            incr_atom = self._atoms.intern("INCR")
             write_prop_atom = self._atoms.intern("IDC_WRITE_PROP")
+            incr_writing = False
+            incr_chunks = bytearray()
+            incr_overflowed = False
 
             while not self._stop_event.is_set():
                 req_hdr = _recv_exact(conn, 4)
@@ -401,7 +407,53 @@ class X11ClipboardServer:
                     unit = fmt // 8 if fmt in (8, 16, 32) else 1
                     new_data = payload[20 : 20 + dlen * unit]
                     if win == _VIRTUAL_OWNER_WINDOW and prop == write_prop_atom:
-                        if new_data:
+                        if not incr_writing and ptype == incr_atom:
+                            # Start ICCCM INCR transfer: acknowledge by emitting
+                            # PropertyNotify(PropertyDelete) so the client sends chunks.
+                            incr_writing = True
+                            incr_chunks.clear()
+                            incr_overflowed = False
+                            conn.sendall(
+                                struct.pack(
+                                    endian + "BBHIIIB15x",
+                                    28,  # PropertyNotify
+                                    0,
+                                    seq,
+                                    win,
+                                    prop,
+                                    _x11_timestamp_ms(),
+                                    1,  # PropertyDelete
+                                )
+                            )
+                        elif incr_writing:
+                            # Acknowledge each chunk with PropertyDelete.
+                            conn.sendall(
+                                struct.pack(
+                                    endian + "BBHIIIB15x",
+                                    28,  # PropertyNotify
+                                    0,
+                                    seq,
+                                    win,
+                                    prop,
+                                    _x11_timestamp_ms(),
+                                    1,  # PropertyDelete
+                                )
+                            )
+                            if new_data:
+                                if len(incr_chunks) + len(new_data) <= _MAX_INCR_BYTES:
+                                    incr_chunks.extend(new_data)
+                                else:
+                                    incr_overflowed = True
+                            else:
+                                # Zero-length chunk signals end of INCR transfer.
+                                incr_writing = False
+                                completed = bytes(incr_chunks)
+                                incr_chunks.clear()
+                                if not incr_overflowed:
+                                    self._backend.write_text(completed)
+                                incr_overflowed = False
+                        else:
+                            # Single-shot transfer (including empty string to clear clipboard).
                             self._backend.write_text(new_data)
                     else:
                         if mode == 0:  # Replace
