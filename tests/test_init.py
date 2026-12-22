@@ -150,6 +150,27 @@ class TestMultiselectTui:
         assert result is None
         assert buf.getvalue().endswith("\x1b[?25h")
 
+    @pytest.mark.parametrize("width", [80, 45, 25])
+    def test_rendered_lines_never_exceed_terminal_width(self, width):
+        import re
+
+        buf = io.StringIO()
+        init._render_multiselect(
+            init.LANGUAGE_KITS,
+            cursor=0,
+            selected={0},
+            stream=buf,
+            use_color=True,
+            redraw=False,
+            max_width=width,
+        )
+        ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+        raw_lines = buf.getvalue().split("\n")[:-1]
+        lines = [ansi_re.sub("", line).lstrip("\r") for line in raw_lines]
+        assert len(lines) == len(init.LANGUAGE_KITS) + 1
+        for line in lines:
+            assert len(line) < width, f"line wrapped at width {width}: {line!r}"
+
 
 class TestNumberedFallbackPicker:
     def test_selects_by_numbers(self, monkeypatch):

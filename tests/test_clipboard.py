@@ -124,18 +124,39 @@ class TestClipboardBridgeHTTP:
         assert s_x == 404
         assert s_u == 404
 
-    def test_env_vars_include_url_token_display_and_askpass(self):
+    def test_public_and_secret_env_vars_keep_secrets_separate(self):
         info = clipboard.ClipboardBridgeInfo(
             url="http://host.docker.internal:12345",
             token="secret-tok",
             display="host.docker.internal:42",
+            xauth_octal="\\377\\377",
         )
-        assert dict(info.env_vars()) == {
+        assert dict(info.public_env_vars()) == {
             "IDC_CLIPBOARD_URL": "http://host.docker.internal:12345",
-            "IDC_CLIPBOARD_TOKEN": "secret-tok",
             "DISPLAY": "host.docker.internal:42",
             "SSH_ASKPASS_REQUIRE": "never",
         }
+        assert info.secret_env_vars() == {
+            "IDC_CLIPBOARD_TOKEN": "secret-tok",
+            "IDC_XAUTH_OCTAL": "\\377\\377",
+        }
+
+    def test_http_server_times_out_stalled_unauthenticated_connection(self, monkeypatch):
+        import socket
+
+        monkeypatch.setattr(clipboard, "_HTTP_SOCKET_TIMEOUT", 0.15)
+        backend = _FakeBackend(text=b"secret")
+        with clipboard.ClipboardBridge(
+            backend, container_host="127.0.0.1", enable_x11=False
+        ) as bridge:
+            sock = socket.create_connection(("127.0.0.1", bridge.port), timeout=2.0)
+            sock.settimeout(2.0)
+            try:
+                # Send nothing; server should close after timeout instead of hanging.
+                data = sock.recv(64)
+                assert data == b""
+            finally:
+                sock.close()
 
 
 class TestClipboardShimsEndToEnd:
@@ -149,13 +170,31 @@ class TestClipboardShimsEndToEnd:
             png=png_bytes,
             text=b"initial text",
         )
-        shim_dir = tmp_path / "shims"
-        shim_dir.mkdir()
-        setup_script = f'__idc_d="{shim_dir}"; ' + clipboard.clipboard_shim_setup()
-        proc = subprocess.run(["sh", "-c", setup_script], check=False)
-        assert proc.returncode == 0
-
+        setup_script = (
+            clipboard.clipboard_shim_setup(has_xauth=True)
+            + 'printf "%s\\n%s\\n%s\\n" "$__idc_c" "$XAUTHORITY" "${IDC_XAUTH_OCTAL:-UNSET}"'
+        )
         with clipboard.ClipboardBridge(backend, container_host="127.0.0.1") as bridge:
+            proc = subprocess.run(
+                ["sh", "-c", setup_script],
+                capture_output=True,
+                text=True,
+                env={
+                    "TMPDIR": str(tmp_path),
+                    "PATH": "/usr/bin:/bin",
+                    "IDC_XAUTH_OCTAL": bridge.info.xauth_octal,
+                },
+                check=False,
+            )
+            assert proc.returncode == 0
+            lines = proc.stdout.splitlines()
+            shim_dir = Path(lines[0])
+            xauth_path = Path(lines[1])
+            assert lines[2] == "UNSET"  # IDC_XAUTH_OCTAL unset after writing
+            assert (shim_dir.stat().st_mode & 0o777) == 0o700
+            assert (xauth_path.stat().st_mode & 0o777) == 0o600
+            assert xauth_path.parent == shim_dir
+
             env = {
                 "PATH": f"{shim_dir}:/usr/bin:/bin",
                 "IDC_CLIPBOARD_URL": bridge.info.url,
@@ -206,6 +245,17 @@ class TestClipboardShimsEndToEnd:
             )
             assert r_xclip_img.returncode == 0
             assert r_xclip_img.stdout == png_bytes
+
+            # wl-copy must ignore --type/-t/-s operands and read stdin instead
+            r_wl_copy_typed = subprocess.run(
+                [str(shim_dir / "wl-copy"), "--type", "text/plain", "-s", "seat0"],
+                input=b"hello from stdin",
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            assert r_wl_copy_typed.returncode == 0
+            assert backend.text == b"hello from stdin"
 
             r_wl_copy = subprocess.run(
                 [str(shim_dir / "wl-copy")],

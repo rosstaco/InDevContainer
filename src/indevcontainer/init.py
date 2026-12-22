@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import select
+import shutil
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -221,6 +222,17 @@ def _read_key_windows() -> str:
     return "other"
 
 
+def _truncate_text(text: str, max_cols: int) -> str:
+    """Truncate *text* to at most *max_cols* characters so a line never wraps."""
+    if max_cols <= 0:
+        return ""
+    if len(text) <= max_cols:
+        return text
+    if max_cols == 1:
+        return "…"
+    return text[: max_cols - 1] + "…"
+
+
 def _render_multiselect(
     kits: Sequence[LanguageKit],
     cursor: int,
@@ -229,11 +241,17 @@ def _render_multiselect(
     stream: TextIO,
     use_color: bool,
     redraw: bool,
+    max_width: int | None = None,
 ) -> None:
-    """Render the multi-select list onto *stream*."""
+    """Render the multi-select list onto *stream* without wrapping lines."""
     total_lines = len(kits) + 1
     if redraw:
         stream.write(f"\x1b[{total_lines}A")
+
+    cols = max_width if max_width is not None else shutil.get_terminal_size((80, 24)).columns
+    # Keep every line strictly within cols - 1 so no terminal auto-wraps onto
+    # an extra physical row (which would break the `\x1b[NA` cursor rewind).
+    max_cols = max(cols - 1, 20)
 
     bold = "\x1b[1m" if use_color else ""
     cyan = "\x1b[36m" if use_color else ""
@@ -241,10 +259,12 @@ def _render_multiselect(
     dim = "\x1b[2m" if use_color else ""
     reset = "\x1b[0m" if use_color else ""
 
-    header = (
-        f"{bold}idc: select dev language kits{reset} "
-        f"{dim}(↑/↓ move, Space toggle, a all, Enter confirm, Esc cancel){reset}"
-    )
+    title = "idc: select language kits"
+    hint = " (↑/↓ Space a Enter Esc)"
+    if len(title) + len(hint) <= max_cols:
+        header = f"{bold}{title}{reset}{dim}{hint}{reset}"
+    else:
+        header = f"{bold}{_truncate_text(title + hint, max_cols)}{reset}"
     stream.write(f"\r\x1b[2K{header}\n")
 
     label_width = max((len(kit.label) for kit in kits), default=0)
@@ -253,8 +273,21 @@ def _render_multiselect(
         is_checked = idx in selected
         pointer = f"{cyan}>{reset}" if is_focused else " "
         box = f"{green}[x]{reset}" if is_checked else "[ ]"
-        label_text = f"{bold}{kit.label:<{label_width}}{reset}" if is_focused else f"{kit.label:<{label_width}}"
-        line = f"  {pointer} {box} {label_text}  {dim}{kit.feature}{reset}"
+        prefix_cols = 8  # "  > [x] "
+        label_plain = f"{kit.label:<{label_width}}"
+        remaining = max_cols - prefix_cols
+        if len(label_plain) >= remaining:
+            label_shown = _truncate_text(label_plain, remaining)
+            label_styled = f"{bold}{label_shown}{reset}" if is_focused else label_shown
+            line = f"  {pointer} {box} {label_styled}"
+        else:
+            label_styled = f"{bold}{label_plain}{reset}" if is_focused else label_plain
+            feat_space = remaining - len(label_plain) - 2
+            if feat_space >= 4:
+                feat_shown = _truncate_text(kit.feature, feat_space)
+                line = f"  {pointer} {box} {label_styled}  {dim}{feat_shown}{reset}"
+            else:
+                line = f"  {pointer} {box} {label_styled}"
         stream.write(f"\r\x1b[2K{line}\n")
 
     stream.flush()

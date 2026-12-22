@@ -927,7 +927,7 @@ def _path_wrapper_argv(
     browser_helper: str | None,
     remote_cli_dir: str | None,
     clipboard_shims: bool = False,
-    xauth_setup: str = "",
+    has_xauth: bool = False,
 ) -> list[str] | None:
     """Wrap *command* in ``sh -c`` to inject host bridges onto ``PATH``.
 
@@ -935,10 +935,11 @@ def _path_wrapper_argv(
     prepend, in the container, at process start:
 
     * an ``xdg-open`` shim (plus common aliases) that ``exec``s the VS Code
-      browser helper — this rescues CLIs that call ``xdg-open`` directly and
-      ignore ``$BROWSER`` (e.g. Atlassian ``acli``);
-    * ``wl-paste``, ``wl-copy``, and ``xclip`` shims backed by the per-session
-      host clipboard bridge (when ``clipboard_shims=True``); and
+      browser helper in reusable ``${TMPDIR:-/tmp}/.idc-openers-<uid>``;
+    * ``wl-paste``, ``wl-copy``, ``xclip``, and ``.Xauthority`` in a fresh
+      private ``0700`` per-session directory (``mktemp -d``) when
+      ``clipboard_shims=True``, so secrets are never exposed via a predictable
+      path and shims never leak into non-clipboard sessions; and
     * VS Code's ``remote-cli`` dir so ``code`` resolves (callers that don't
       want it — e.g. ``idc copilot`` — pass ``remote_cli_dir=None``).
 
@@ -949,29 +950,24 @@ def _path_wrapper_argv(
     """
     prepends: list[str] = []
     setup = ""
-    if browser_helper or clipboard_shims:
-        # ${TMPDIR:-/tmp}/.idc-openers-<uid>: deterministic + per-user so it's
-        # reused across shells and avoids cross-user permission clashes.
-        setup = (
+    if browser_helper:
+        helper_q = shlex.quote(browser_helper)
+        # ${TMPDIR:-/tmp}/.idc-openers-<uid>: reusable browser-only shim dir.
+        setup += (
             '__idc_d="${TMPDIR:-/tmp}/.idc-openers-$(id -u)"; '
-            'mkdir -p "$__idc_d"; '
+            'mkdir -p "$__idc_d" && '
+            "printf '#!/bin/sh\\nexec %s \"$@\"\\n' " + helper_q
+            + ' > "$__idc_d/xdg-open" && '
+            'chmod +x "$__idc_d/xdg-open" && '
+            "for __a in " + _BROWSER_SHIM_ALIASES + "; do "
+            'ln -sf xdg-open "$__idc_d/$__a"; done; '
         )
-        if browser_helper:
-            helper_q = shlex.quote(browser_helper)
-            setup += (
-                "printf '#!/bin/sh\\nexec %s \"$@\"\\n' " + helper_q
-                + ' > "$__idc_d/xdg-open" && '
-                'chmod +x "$__idc_d/xdg-open" && '
-                "for __a in " + _BROWSER_SHIM_ALIASES + "; do "
-                'ln -sf xdg-open "$__idc_d/$__a"; done; '
-            )
-        if clipboard_shims:
-            from indevcontainer.clipboard import clipboard_shim_setup
-
-            setup += clipboard_shim_setup()
-            if xauth_setup:
-                setup += xauth_setup
         prepends.append('"$__idc_d"')
+    if clipboard_shims:
+        from indevcontainer.clipboard import clipboard_shim_setup
+
+        setup += clipboard_shim_setup(has_xauth=has_xauth)
+        prepends.append('"$__idc_c"')
     if remote_cli_dir:
         prepends.append(shlex.quote(remote_cli_dir))
     if not prepends:
@@ -1026,8 +1022,11 @@ def run_shell(path: str, *, insiders: bool, shell_override: str | None) -> int:
     if ctx.browser_helper:
         argv.extend(["-e", f"BROWSER={ctx.browser_helper}"])
     if bridge is not None:
-        for k, v in bridge.info.env_vars():
+        for k, v in bridge.info.public_env_vars():
             argv.extend(["-e", f"{k}={v}"])
+        # Pass secrets via name-only `-e VAR` so values stay out of host argv.
+        for k in bridge.info.secret_env_vars():
+            argv.extend(["-e", k])
     for k, v in resolved.env:
         argv.extend(["-e", f"{k}={v}"])
     argv.append(ctx.container_id)
@@ -1037,7 +1036,7 @@ def run_shell(path: str, *, insiders: bool, shell_override: str | None) -> int:
         browser_helper=ctx.browser_helper,
         remote_cli_dir=ctx.remote_cli_dir,
         clipboard_shims=bridge is not None,
-        xauth_setup=bridge.info.xauth_setup if bridge is not None else "",
+        has_xauth=bool(bridge.info.xauth_octal) if bridge is not None else False,
     )
     argv.extend(wrapper if wrapper is not None else command)
 

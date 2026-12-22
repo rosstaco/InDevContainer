@@ -39,6 +39,8 @@ _ATOM_STRING = 31
 
 _AUTH_PROTOCOL_NAME = b"MIT-MAGIC-COOKIE-1"
 _MAX_INCR_BYTES = 10 * 1024 * 1024  # 10 MiB cap for INCR clipboard writes
+_MAX_X11_CONCURRENCY = 16
+_X11_HANDSHAKE_TIMEOUT = 5.0
 
 _TEXT_TARGET_NAMES = frozenset(
     {
@@ -162,6 +164,7 @@ class X11ClipboardServer:
         self._atoms = _AtomTable()
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._conn_sem = threading.BoundedSemaphore(_MAX_X11_CONCURRENCY)
         self._selection_owners: dict[int, int] = {}
         self._sock, self._display_num = self._bind_display(
             bind_host, display_min, display_max
@@ -187,15 +190,9 @@ class X11ClipboardServer:
     def xauthority_bytes(self) -> bytes:
         return build_xauthority_record(self._display_num, self._cookie)
 
-    def xauthority_setup_snippet(self) -> str:
-        """POSIX ``sh`` snippet writing a per-session ``.Xauthority`` file (mode 600)."""
-        octal = _encode_octal_printf(self.xauthority_bytes())
-        auth_file = f'"$__idc_d/.Xauthority-{self._display_num}"'
-        return (
-            f"(umask 077 && printf '{octal}' > {auth_file}) && "
-            f"chmod 600 {auth_file} && "
-            f"export XAUTHORITY={auth_file}; "
-        )
+    def xauthority_octal(self) -> str:
+        """Encode the ``.Xauthority`` record as POSIX ``printf`` octal escapes."""
+        return _encode_octal_printf(self.xauthority_bytes())
 
     @staticmethod
     def _bind_display(
@@ -242,13 +239,28 @@ class X11ClipboardServer:
                 continue
             except OSError:
                 break
-            conn.settimeout(None)
-            threading.Thread(
-                target=self._serve_client,
-                args=(conn,),
-                daemon=True,
-                name="idc-x11-client",
-            ).start()
+            if not self._conn_sem.acquire(blocking=False):
+                with contextlib.suppress(OSError):
+                    conn.close()
+                continue
+            conn.settimeout(_X11_HANDSHAKE_TIMEOUT)
+            try:
+                threading.Thread(
+                    target=self._serve_client_guarded,
+                    args=(conn,),
+                    daemon=True,
+                    name="idc-x11-client",
+                ).start()
+            except Exception:
+                self._conn_sem.release()
+                with contextlib.suppress(OSError):
+                    conn.close()
+
+    def _serve_client_guarded(self, conn: socket.socket) -> None:
+        try:
+            self._serve_client(conn)
+        finally:
+            self._conn_sem.release()
 
     def _build_setup_success(self, endian: str) -> bytes:
         byte_order = 0 if endian == "<" else 1
@@ -352,6 +364,9 @@ class X11ClipboardServer:
                 return
 
             conn.sendall(self._build_setup_success(endian))
+            # Handshake authenticated; clear handshake timeout for long-lived
+            # clipboard client connections.
+            conn.settimeout(None)
 
             seq = 0
             clipboard_atom = self._atoms.intern("CLIPBOARD")

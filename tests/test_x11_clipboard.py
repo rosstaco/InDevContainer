@@ -285,13 +285,25 @@ class TestX11ClipboardServer:
 
         assert backend.written == [b"hello world!"]
 
-    def test_concurrent_servers_use_distinct_xauthority_files(self):
+    def test_stalled_unauthenticated_handshake_times_out(self, monkeypatch):
+        from indevcontainer import x11_clipboard
+
+        monkeypatch.setattr(x11_clipboard, "_X11_HANDSHAKE_TIMEOUT", 0.15)
+        backend = _FakeBackend()
+        with X11ClipboardServer(backend) as srv:
+            sock = socket.create_connection(("127.0.0.1", srv.port), timeout=2.0)
+            sock.settimeout(2.0)
+            try:
+                # Send no handshake bytes; server should time out and close.
+                assert sock.recv(64) == b""
+            finally:
+                sock.close()
+
+    def test_concurrent_servers_have_distinct_displays_and_xauthority_octal(self):
         b1, b2 = _FakeBackend(), _FakeBackend()
         with X11ClipboardServer(b1) as s1, X11ClipboardServer(b2) as s2:
             assert s1.display_num != s2.display_num
-            assert f".Xauthority-{s1.display_num}" in s1.xauthority_setup_snippet()
-            assert f".Xauthority-{s2.display_num}" in s2.xauthority_setup_snippet()
-            assert s1.xauthority_setup_snippet() != s2.xauthority_setup_snippet()
+            assert s1.xauthority_octal() != s2.xauthority_octal()
 
     def test_xauthority_record_uses_family_wild(self):
         cookie = b"\x01\x02" * 8

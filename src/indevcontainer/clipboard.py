@@ -359,17 +359,23 @@ def _detect_backend() -> tuple[ClipboardBackend, str, str] | None:
 
 @dataclass(frozen=True, slots=True)
 class ClipboardBridgeInfo:
-    """Container-visible connection details for a running clipboard bridge."""
+    """Container-visible connection details for a running clipboard bridge.
+
+    Non-secret variables (URL, ``DISPLAY``, ``SSH_ASKPASS_REQUIRE``) go in
+    ``public_env_vars()``; secrets (bearer token, Xauthority octal payload) go
+    in ``secret_env_vars()`` so callers pass them with Docker's name-only
+    ``-e VAR`` flag via a private child environment instead of exposing them
+    in host ``argv``.
+    """
 
     url: str
     token: str
     display: str | None = None
-    xauth_setup: str = ""
+    xauth_octal: str = ""
 
-    def env_vars(self) -> tuple[tuple[str, str], ...]:
+    def public_env_vars(self) -> tuple[tuple[str, str], ...]:
         pairs: list[tuple[str, str]] = [
             ("IDC_CLIPBOARD_URL", self.url),
-            ("IDC_CLIPBOARD_TOKEN", self.token),
         ]
         if self.display:
             pairs.append(("DISPLAY", self.display))
@@ -377,6 +383,43 @@ class ClipboardBridgeInfo:
             # just because DISPLAY is set for clipboard access.
             pairs.append(("SSH_ASKPASS_REQUIRE", "never"))
         return tuple(pairs)
+
+    def secret_env_vars(self) -> dict[str, str]:
+        secrets_map = {"IDC_CLIPBOARD_TOKEN": self.token}
+        if self.xauth_octal:
+            secrets_map["IDC_XAUTH_OCTAL"] = self.xauth_octal
+        return secrets_map
+
+
+_MAX_HTTP_CONCURRENCY = 16
+_HTTP_SOCKET_TIMEOUT = 5.0
+
+
+class _BoundedHTTPServer(http.server.ThreadingHTTPServer):
+    """``ThreadingHTTPServer`` with a concurrency cap to prevent thread exhaustion."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type) -> None:
+        self._conn_sem = threading.BoundedSemaphore(_MAX_HTTP_CONCURRENCY)
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: object, client_address: object) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: object, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
 
 class ClipboardBridge:
@@ -396,19 +439,19 @@ class ClipboardBridge:
         self._port = self._server.server_address[1]
         self._x11: X11ClipboardServer | None = None
         display: str | None = None
-        xauth_setup = ""
+        xauth_octal = ""
         if enable_x11:
             try:
                 self._x11 = X11ClipboardServer(backend, bind_host=bind_host)
                 display = f"{container_host}:{self._x11.display_num}"
-                xauth_setup = self._x11.xauthority_setup_snippet()
+                xauth_octal = self._x11.xauthority_octal()
             except OSError:
                 self._x11 = None
         self._info = ClipboardBridgeInfo(
             url=f"http://{container_host}:{self._port}",
             token=self._token,
             display=display,
-            xauth_setup=xauth_setup,
+            xauth_octal=xauth_octal,
         )
         self._thread = threading.Thread(
             target=self._server.serve_forever,
@@ -425,11 +468,15 @@ class ClipboardBridge:
     def port(self) -> int:
         return self._port
 
-    def _create_server(self, bind_host: str) -> http.server.ThreadingHTTPServer:
+    def _create_server(self, bind_host: str) -> _BoundedHTTPServer:
         backend = self._backend
         expected_auth = f"Bearer {self._token}"
 
         class _Handler(http.server.BaseHTTPRequestHandler):
+            def setup(self) -> None:
+                self.timeout = _HTTP_SOCKET_TIMEOUT
+                super().setup()
+
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return  # Keep terminal output clean.
 
@@ -438,6 +485,7 @@ class ClipboardBridge:
                 if hmac.compare_digest(provided, expected_auth):
                     return True
                 self.send_response(403)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return False
 
@@ -505,7 +553,7 @@ class ClipboardBridge:
                 self.send_response(204 if ok else 500)
                 self.end_headers()
 
-        return http.server.ThreadingHTTPServer((bind_host, 0), _Handler)
+        return _BoundedHTTPServer((bind_host, 0), _Handler)
 
     def start(self) -> ClipboardBridge:
         self._thread.start()
@@ -544,10 +592,20 @@ def start_clipboard_bridge(*, interactive_tty: bool) -> ClipboardBridge | None:
         return None
 
 
-def clipboard_shim_setup() -> str:
-    """Return a POSIX ``sh`` snippet creating ``wl-paste``, ``wl-copy``, and ``xclip`` in ``$__idc_d``."""
+def clipboard_shim_setup(*, has_xauth: bool = False) -> str:
+    """Return a POSIX ``sh`` snippet creating clipboard shims in private ``$__idc_c``."""
+    xauth_part = ""
+    if has_xauth:
+        xauth_part = (
+            '(umask 077 && printf "$IDC_XAUTH_OCTAL" > "$__idc_c/.Xauthority") && '
+            'export XAUTHORITY="$__idc_c/.Xauthority"; '
+            "unset IDC_XAUTH_OCTAL; "
+        )
     return (
-        "cat <<'__IDC_WL_PASTE__' > \"$__idc_d/wl-paste\"\n"
+        '__idc_c=$(mktemp -d "${TMPDIR:-/tmp}/.idc-clip.XXXXXX"); '
+        'chmod 700 "$__idc_c"; '
+        + xauth_part
+        + "cat <<'__IDC_WL_PASTE__' > \"$__idc_c/wl-paste\"\n"
         "#!/bin/sh\n"
         'mode="text"\n'
         'while [ $# -gt 0 ]; do\n'
@@ -561,11 +619,14 @@ def clipboard_shim_setup() -> str:
         "done\n"
         'exec curl -fsS --max-time 5 -H "Authorization: Bearer $IDC_CLIPBOARD_TOKEN" "$IDC_CLIPBOARD_URL/$mode"\n'
         "__IDC_WL_PASTE__\n"
-        "cat <<'__IDC_WL_COPY__' > \"$__idc_d/wl-copy\"\n"
+        "cat <<'__IDC_WL_COPY__' > \"$__idc_c/wl-copy\"\n"
         "#!/bin/sh\n"
         'text=""\n'
         'while [ $# -gt 0 ]; do\n'
         '  case "$1" in\n'
+        "    -t|--type|-s|--seat) if [ $# -gt 1 ]; then shift; fi ;;\n"
+        "    --type=*|--seat=*) ;;\n"
+        '    --) shift; while [ $# -gt 0 ]; do text="${text:+$text }$1"; shift; done; break ;;\n'
         "    -*) ;;\n"
         '    *) text="${text:+$text }$1" ;;\n'
         "  esac\n"
@@ -577,7 +638,7 @@ def clipboard_shim_setup() -> str:
         "fi\n"
         'exec curl -fsS --max-time 3 -X POST -H "Authorization: Bearer $IDC_CLIPBOARD_TOKEN" --data-binary @- "$IDC_CLIPBOARD_URL/text"\n'
         "__IDC_WL_COPY__\n"
-        "cat <<'__IDC_XCLIP__' > \"$__idc_d/xclip\"\n"
+        "cat <<'__IDC_XCLIP__' > \"$__idc_c/xclip\"\n"
         "#!/bin/sh\n"
         "out=0\n"
         'target=""\n'
@@ -600,5 +661,5 @@ def clipboard_shim_setup() -> str:
         "fi\n"
         'exec curl -fsS --max-time 3 -X POST -H "Authorization: Bearer $IDC_CLIPBOARD_TOKEN" --data-binary @- "$IDC_CLIPBOARD_URL/text"\n'
         "__IDC_XCLIP__\n"
-        'chmod +x "$__idc_d/wl-paste" "$__idc_d/wl-copy" "$__idc_d/xclip"; '
+        'chmod +x "$__idc_c/wl-paste" "$__idc_c/wl-copy" "$__idc_c/xclip"; '
     )

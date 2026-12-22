@@ -104,26 +104,32 @@ class TestBuildDockerExecArgv:
         assert not any(a.startswith("COLORTERM=") for a in pipe_argv)
         assert not any(a.startswith("TERM_PROGRAM=") for a in pipe_argv)
 
-    def test_clipboard_info_adds_env_and_shims(self):
+    def test_clipboard_info_keeps_secrets_out_of_argv_and_uses_private_dir(self):
         ctx = _make_ctx(exec_user=None, workdir=None, ssh_sock=None)
         clip = ClipboardBridgeInfo(
             url="http://host.docker.internal:55555",
-            token="tok123",
+            token="super-secret-token-xyz",
             display="host.docker.internal:42",
-            xauth_setup='export XAUTHORITY="$__idc_d/.Xauthority"; ',
+            xauth_octal="\\377\\377\\001\\002",
         )
         argv = build_docker_exec_argv(
             ctx, ["copilot"], interactive_tty=True, clipboard_info=clip, environ={}
         )
         assert "IDC_CLIPBOARD_URL=http://host.docker.internal:55555" in argv
-        assert "IDC_CLIPBOARD_TOKEN=tok123" in argv
         assert "DISPLAY=host.docker.internal:42" in argv
         assert "SSH_ASKPASS_REQUIRE=never" in argv
+        # Secrets must be passed as name-only `-e VAR`, NEVER as values in argv.
+        assert "IDC_CLIPBOARD_TOKEN" in argv
+        assert "IDC_XAUTH_OCTAL" in argv
+        assert not any("super-secret-token-xyz" in a for a in argv)
+        assert not any("\\377\\377\\001\\002" in a for a in argv)
         assert argv[-3] == "sh"
         assert argv[-2] == "-c"
+        assert "mktemp -d" in argv[-1]
         assert "wl-paste" in argv[-1]
         assert "xclip" in argv[-1]
         assert "XAUTHORITY" in argv[-1]
+        assert "unset IDC_XAUTH_OCTAL" in argv[-1]
         assert argv[-1].endswith("exec copilot")
 
 
@@ -139,10 +145,17 @@ class TestForwardedTerminalEnv:
 
 
 class TestRunDockerWithBridge:
-    def test_runs_subprocess_and_closes_bridge(self):
+    def test_runs_subprocess_with_secret_env_and_closes_bridge(self):
         closed = []
 
         class _FakeBridge:
+            info = ClipboardBridgeInfo(
+                url="http://host.docker.internal:55555",
+                token="secret-tok",
+                display="host.docker.internal:42",
+                xauth_octal="\\377\\377",
+            )
+
             def close(self):
                 closed.append(True)
 
@@ -151,7 +164,11 @@ class TestRunDockerWithBridge:
             rc = run_docker_with_bridge(["docker", "exec", "-it", "cid", "copilot"], _FakeBridge())
 
         assert rc == 0
-        m_run.assert_called_once_with(["docker", "exec", "-it", "cid", "copilot"], check=False)
+        m_run.assert_called_once()
+        assert m_run.call_args.args == (["docker", "exec", "-it", "cid", "copilot"],)
+        child_env = m_run.call_args.kwargs["env"]
+        assert child_env["IDC_CLIPBOARD_TOKEN"] == "secret-tok"
+        assert child_env["IDC_XAUTH_OCTAL"] == "\\377\\377"
         assert closed == [True]
 
 

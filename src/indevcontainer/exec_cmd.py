@@ -82,8 +82,12 @@ def build_docker_exec_argv(
     if ctx.browser_helper:
         argv.extend(["-e", f"BROWSER={ctx.browser_helper}"])
     if clipboard_info is not None:
-        for key, val in clipboard_info.env_vars():
+        for key, val in clipboard_info.public_env_vars():
             argv.extend(["-e", f"{key}={val}"])
+        # Pass secrets via Docker's name-only `-e VAR` so values stay in the
+        # private child environment and never appear in host argv.
+        for key in clipboard_info.secret_env_vars():
+            argv.extend(["-e", key])
     argv.append(ctx.container_id)
 
     wrapper = _path_wrapper_argv(
@@ -91,7 +95,7 @@ def build_docker_exec_argv(
         browser_helper=ctx.browser_helper,
         remote_cli_dir=ctx.remote_cli_dir if include_remote_cli else None,
         clipboard_shims=clipboard_info is not None,
-        xauth_setup=clipboard_info.xauth_setup if clipboard_info is not None else "",
+        has_xauth=bool(clipboard_info.xauth_octal) if clipboard_info is not None else False,
     )
     argv.extend(wrapper if wrapper is not None else command)
     return argv
@@ -99,12 +103,13 @@ def build_docker_exec_argv(
 
 def run_docker_with_bridge(argv: list[str], bridge: ClipboardBridge) -> int:
     """Run ``docker exec`` while keeping *bridge* alive, then shut it down."""
+    child_env = {**os.environ, **bridge.info.secret_env_vars()}
     prev_sigint = signal.getsignal(signal.SIGINT)
     try:
         # Let the foreground `docker exec` child receive Ctrl-C directly
         # without terminating this parent process and its clipboard server.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        proc = subprocess.run(argv, check=False)
+        proc = subprocess.run(argv, env=child_env, check=False)
         return proc.returncode
     except OSError as exc:
         print(f"idc: failed to exec docker: {exc}", file=sys.stderr)
