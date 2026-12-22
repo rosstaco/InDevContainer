@@ -9,6 +9,7 @@ with ``idc shell`` and ``idc copilot``.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import subprocess
@@ -103,18 +104,34 @@ def build_docker_exec_argv(
 def run_docker_with_bridge(argv: list[str], bridge: ClipboardBridge) -> int:
     """Run ``docker exec`` while keeping *bridge* alive, then shut it down."""
     child_env = {**os.environ, **bridge.info.secret_env_vars()}
-    prev_sigint = signal.getsignal(signal.SIGINT)
+    forwarded_sigs = [
+        sig for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if sig is not None
+    ]
+    prev_handlers: dict[int, object] = {
+        signal.SIGINT: signal.getsignal(signal.SIGINT),
+        **{sig: signal.getsignal(sig) for sig in forwarded_sigs},
+    }
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _forward_termination(signum: int, _frame: object) -> None:
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.send_signal(signum)
+
     try:
         # Let the foreground `docker exec` child receive Ctrl-C directly
         # without terminating this parent process and its clipboard server.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        proc = subprocess.run(argv, env=child_env, check=False)
-        return proc.returncode
+        for sig in forwarded_sigs:
+            signal.signal(sig, _forward_termination)
+        proc = subprocess.Popen(argv, env=child_env)
+        return proc.wait()
     except OSError as exc:
         print(f"idc: failed to exec docker: {exc}", file=sys.stderr)
         return 127
     finally:
-        signal.signal(signal.SIGINT, prev_sigint)
+        for sig, handler in prev_handlers.items():
+            signal.signal(sig, handler)  # type: ignore[arg-type]
         bridge.close()
 
 

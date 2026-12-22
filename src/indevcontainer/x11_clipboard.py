@@ -499,32 +499,46 @@ class X11ClipboardServer:
                                 )
                             )
                         elif incr_writing:
-                            # Acknowledge each chunk with PropertyDelete.
-                            conn.sendall(
-                                struct.pack(
-                                    endian + "BBHIIIB15x",
-                                    28,  # PropertyNotify
-                                    0,
-                                    seq,
-                                    win,
-                                    prop,
-                                    _x11_timestamp_ms(),
-                                    1,  # PropertyDelete
-                                )
-                            )
                             if new_data:
                                 if len(incr_chunks) + len(new_data) <= _MAX_INCR_BYTES:
                                     incr_chunks.extend(new_data)
                                 else:
                                     incr_overflowed = True
+                                # Acknowledge each chunk with PropertyDelete.
+                                conn.sendall(
+                                    struct.pack(
+                                        endian + "BBHIIIB15x",
+                                        28,  # PropertyNotify
+                                        0,
+                                        seq,
+                                        win,
+                                        prop,
+                                        _x11_timestamp_ms(),
+                                        1,  # PropertyDelete
+                                    )
+                                )
                             else:
-                                # Zero-length chunk signals end of INCR transfer.
+                                # Zero-length chunk signals end of INCR transfer:
+                                # finish the host write BEFORE acknowledging so
+                                # short-lived clients cannot exit before copy completes.
                                 incr_writing = False
                                 completed = bytes(incr_chunks)
                                 incr_chunks.clear()
                                 if not incr_overflowed:
                                     self._backend.write_text(completed)
                                 incr_overflowed = False
+                                conn.sendall(
+                                    struct.pack(
+                                        endian + "BBHIIIB15x",
+                                        28,  # PropertyNotify
+                                        0,
+                                        seq,
+                                        win,
+                                        prop,
+                                        _x11_timestamp_ms(),
+                                        1,  # PropertyDelete
+                                    )
+                                )
                                 _release_clipboard_owner(seq)
                         else:
                             # Single-shot transfer (including empty string to clear clipboard).

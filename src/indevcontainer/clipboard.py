@@ -260,7 +260,14 @@ class LinuxClipboardBackend:
             return []
         if proc.returncode != 0:
             return []
-        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        targets = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        # Wayland clipboards often advertise only `text/plain;charset=utf-8`,
+        # whereas X11 clients like clipboard-rs check for `UTF8_STRING`.
+        if "UTF8_STRING" not in targets and any(
+            t.startswith("text/plain") or t in ("STRING", "TEXT") for t in targets
+        ):
+            targets.append("UTF8_STRING")
+        return targets
 
     def read_image_png(self) -> bytes | None:
         cmd = (

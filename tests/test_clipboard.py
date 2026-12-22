@@ -132,3 +132,14 @@ class TestWSLClipboardEncoding:
         assert ok is True
         sent = m_run.call_args.kwargs["input"]
         assert sent == b"\xff\xfe" + text.encode("utf-16-le")
+
+
+class TestLinuxWaylandTargets:
+    def test_adds_utf8_string_alias_for_wayland_text_mime(self):
+        fake_proc = type(
+            "P", (), {"returncode": 0, "stdout": "text/plain;charset=utf-8\nimage/png\n"}
+        )()
+        with patch("indevcontainer.clipboard.subprocess.run", return_value=fake_proc):
+            targets = clipboard.LinuxClipboardBackend(use_wayland=True).read_targets()
+        assert "UTF8_STRING" in targets
+        assert "image/png" in targets

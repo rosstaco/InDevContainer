@@ -150,15 +150,55 @@ class TestRunDockerWithBridge:
             def close(self):
                 closed.append(True)
 
-        fake_proc = type("P", (), {"returncode": 0})()
-        with patch("indevcontainer.exec_cmd.subprocess.run", return_value=fake_proc) as m_run:
+        class _FakeProc:
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return 0
+
+        with patch("indevcontainer.exec_cmd.subprocess.Popen", return_value=_FakeProc()) as m_popen:
             rc = run_docker_with_bridge(["docker", "exec", "-it", "cid", "copilot"], _FakeBridge())
 
         assert rc == 0
-        m_run.assert_called_once()
-        assert m_run.call_args.args == (["docker", "exec", "-it", "cid", "copilot"],)
-        child_env = m_run.call_args.kwargs["env"]
+        m_popen.assert_called_once()
+        assert m_popen.call_args.args == (["docker", "exec", "-it", "cid", "copilot"],)
+        child_env = m_popen.call_args.kwargs["env"]
         assert child_env["IDC_XAUTH_OCTAL"] == "\\377\\377"
+        assert closed == [True]
+
+    def test_forwards_sigterm_to_docker_child(self):
+        import os
+        import signal
+
+        sent_signals: list[int] = []
+        closed: list[bool] = []
+
+        class _FakeBridge:
+            info = ClipboardBridgeInfo(
+                display="host.docker.internal:42",
+                xauth_octal="\\377\\377",
+            )
+
+            def close(self):
+                closed.append(True)
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+            def send_signal(self, sig):
+                sent_signals.append(sig)
+
+            def wait(self):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return 143
+
+        with patch("indevcontainer.exec_cmd.subprocess.Popen", return_value=_FakeProc()):
+            rc = run_docker_with_bridge(["docker", "exec", "-it", "cid", "copilot"], _FakeBridge())
+
+        assert rc == 143
+        assert sent_signals == [signal.SIGTERM]
         assert closed == [True]
 
 
