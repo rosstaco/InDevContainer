@@ -24,6 +24,12 @@ The CLI is subcommand-only — no top-level positional. Subcommands:
 
 * `idc code [-i] <path>` — `indevcontainer.core.run_code`. Constructs the
   devcontainer URI and launches VS Code (or VS Code Insiders).
+* `idc init [<path>] [--kit KIT ...] [--no-kits] [--force] [--no-open]` —
+  `indevcontainer.init.run_init`. Checks if a devcontainer exists and, if
+  not, scaffolds `.devcontainer/devcontainer.json` (plus
+  `.devcontainer/instructions/python-uv.instructions.md` when `python` is
+  selected) using a zero-dep arrow-key checkbox TUI or CLI flags, then
+  optionally prompts to open or build/start the container.
 * `idc shell <path> [--shell EXE] [-i]` — `indevcontainer.shell.run_shell`.
   `docker exec -it`s into the project's running container with the resolved
   terminal profile.
@@ -31,9 +37,14 @@ The CLI is subcommand-only — no top-level positional. Subcommands:
   `indevcontainer.copilot.run_copilot`. Same container resolution as
   `idc shell`, but execs `copilot` inside the container. **This subcommand
   bypasses argparse** (see `_split_copilot_args` in `cli.py`) so that
-  arbitrary flags like `--yolo` / `--resume` forward to `copilot` without
-  requiring a `--` separator. The first non-flag arg is the project path;
-  `--` is honored as an optional explicit separator.
+  arbitrary flags (`--yolo`, `--resume`) and subcommands (`update`, `plugin`)
+  forward to `copilot` without requiring a `--` separator. The first arg is
+  treated as the project path only if it looks like a path or names an
+  existing directory; `--` is honored as an optional explicit separator.
+* `idc <command> [args...]` (or `idc -- <command> [args...]`) —
+  `indevcontainer.exec_cmd.run_exec`. Any non-reserved first token runs
+  directly inside the current directory's devcontainer via `docker exec`
+  (using `-it` on a TTY, `-i` when piped, via `prepare_container_exec(..., require_tty=False)`).
 * `idc doctor [path]` — `indevcontainer.doctor.run_doctor`.
 * `idc update [--check]` — `indevcontainer.update.{run_update, run_update_check}`.
 
