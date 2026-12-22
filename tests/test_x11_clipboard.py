@@ -197,10 +197,19 @@ class TestX11ClipboardServer:
                     )
                     + padded
                 )
-                # Sync barrier via GetInputFocus (opcode 43) so server processes ChangeProperty
-                sock.sendall(struct.pack("<BBH", 43, 0, 1))
-                sync = _recv_exact(sock, 32)
-                assert sync is not None and sync[0] == 1
+                # Server must emit SelectionClear (code 29) and release ownership
+                # so xclip -i exits and arboard reads fresh host data next time.
+                clear_ev = _recv_exact(sock, 32)
+                assert clear_ev is not None and clear_ev[0] == 29
+                _ts2, cleared_owner, cleared_sel = struct.unpack_from("<III", clear_ev, 4)
+                assert cleared_owner == win
+                assert cleared_sel == clipboard_atom
+
+                # GetSelectionOwner (opcode 23) should now return virtual host owner (2).
+                sock.sendall(struct.pack("<BBHI", 23, 0, 2, clipboard_atom))
+                owner_reply = _recv_exact(sock, 32)
+                assert owner_reply is not None and owner_reply[0] == 1
+                assert struct.unpack_from("<I", owner_reply, 8)[0] == 2
             finally:
                 sock.close()
 
@@ -222,9 +231,8 @@ class TestX11ClipboardServer:
                 sock.sendall(
                     struct.pack("<BBHIIIB3xI", 18, 0, 6, requestor, prop, target, 8, 0)
                 )
-                sock.sendall(struct.pack("<BBH", 43, 0, 1))
-                sync = _recv_exact(sock, 32)
-                assert sync is not None and sync[0] == 1
+                clear_ev = _recv_exact(sock, 32)
+                assert clear_ev is not None and clear_ev[0] == 29
             finally:
                 sock.close()
 
@@ -274,16 +282,57 @@ class TestX11ClipboardServer:
                     assert ack is not None and ack[0] == 28 and ack[16] == 1
                     assert backend.written == []
 
-                # Step 3: send zero-length terminator chunk.
+                # Step 3: send zero-length terminator chunk -> PropertyDelete + SelectionClear.
                 sock.sendall(
                     struct.pack("<BBHIIIB3xI", 18, 0, 6, requestor, prop, target, 8, 0)
                 )
                 ack_end = _recv_exact(sock, 32)
                 assert ack_end is not None and ack_end[0] == 28 and ack_end[16] == 1
+                clear_ev = _recv_exact(sock, 32)
+                assert clear_ev is not None and clear_ev[0] == 29
             finally:
                 sock.close()
 
         assert backend.written == [b"hello world!"]
+
+    def test_unhandled_reply_opcode_returns_bad_implementation_error(self):
+        backend = _FakeBackend()
+        with X11ClipboardServer(backend) as srv:
+            sock, status = _x11_handshake(srv.port, srv.cookie)
+            assert status == 1
+            sock.settimeout(2.0)
+            try:
+                # GetModifierMapping (opcode 119, length 1) expects a reply;
+                # server must return an X11 Error instead of letting the client hang.
+                sock.sendall(struct.pack("<BBH", 119, 0, 1))
+                err = _recv_exact(sock, 32)
+                assert err is not None
+                assert err[0] == 0  # Error
+                assert err[1] == 17  # BadImplementation
+                assert err[10] == 119  # major_opcode
+            finally:
+                sock.close()
+
+    def test_distinct_resource_id_base_per_connection(self):
+        backend = _FakeBackend()
+        with X11ClipboardServer(backend) as srv:
+            bases = []
+            for _ in range(2):
+                sock = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+                try:
+                    proto = b"MIT-MAGIC-COOKIE-1"
+                    hdr = struct.pack("<BBHHHH2x", ord("l"), 0, 11, 0, len(proto), len(srv.cookie))
+                    sock.sendall(hdr + _pad4(proto) + _pad4(srv.cookie))
+                    rhdr = _recv_exact(sock, 8)
+                    assert rhdr is not None
+                    status, _, _, _, words = struct.unpack("<BBHHH", rhdr)
+                    assert status == 1
+                    body = _recv_exact(sock, words * 4)
+                    assert body is not None
+                    bases.append(struct.unpack_from("<I", body, 4)[0])
+                finally:
+                    sock.close()
+        assert bases[0] != bases[1]
 
     def test_stalled_unauthenticated_handshake_times_out(self, monkeypatch):
         from indevcontainer import x11_clipboard

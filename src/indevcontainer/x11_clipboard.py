@@ -42,6 +42,32 @@ _MAX_INCR_BYTES = 10 * 1024 * 1024  # 10 MiB cap for INCR clipboard writes
 _MAX_X11_CONCURRENCY = 16
 _X11_HANDSHAKE_TIMEOUT = 5.0
 
+# Core X11 opcodes that never expect a reply (handled or safely ignored).
+# Any other unhandled opcode receives a BadImplementation error (code 17)
+# so X11 GUI apps fail fast instead of deadlocking on a missing reply.
+_NO_REPLY_OPCODES = frozenset(
+    {
+        1,  # CreateWindow
+        2,  # ChangeWindowAttributes
+        4,  # DestroyWindow
+        5,  # DestroySubwindows
+        6,  # ChangeSaveSet
+        7,  # ReparentWindow
+        8,  # MapWindow
+        9,  # MapSubwindows
+        10,  # UnmapWindow
+        11,  # UnmapSubwindows
+        12,  # ConfigureWindow
+        18,  # ChangeProperty
+        19,  # DeleteProperty
+        22,  # SetSelectionOwner
+        24,  # ConvertSelection
+        25,  # SendEvent
+        42,  # SetInputFocus
+        127,  # NoOperation
+    }
+)
+
 _TEXT_TARGET_NAMES = frozenset(
     {
         "UTF8_STRING",
@@ -166,6 +192,7 @@ class X11ClipboardServer:
         self._lock = threading.Lock()
         self._conn_sem = threading.BoundedSemaphore(_MAX_X11_CONCURRENCY)
         self._selection_owners: dict[int, int] = {}
+        self._next_client_id = 1
         self._sock, self._display_num = self._bind_display(
             bind_host, display_min, display_max
         )
@@ -262,7 +289,13 @@ class X11ClipboardServer:
         finally:
             self._conn_sem.release()
 
-    def _build_setup_success(self, endian: str) -> bytes:
+    def _alloc_resource_id_base(self) -> int:
+        with self._lock:
+            cid = self._next_client_id
+            self._next_client_id = (cid % 1023) + 1
+        return cid << 21
+
+    def _build_setup_success(self, endian: str, resource_id_base: int) -> bytes:
         byte_order = 0 if endian == "<" else 1
         vendor = _pad4(b"idc")
         pixmap_fmt = struct.pack(endian + "BBB5x", 24, 32, 32)
@@ -303,7 +336,7 @@ class X11ClipboardServer:
             struct.pack(
                 endian + "IIIIHHBBBBBBBB4x",
                 1,  # release_number
-                0x00200000,  # resource_id_base
+                resource_id_base,
                 0x001FFFFF,  # resource_id_mask
                 0,  # motion_buffer_size
                 len(b"idc"),
@@ -334,6 +367,8 @@ class X11ClipboardServer:
 
     def _serve_client(self, conn: socket.socket) -> None:
         properties: dict[tuple[int, int], tuple[int, int, bytes]] = {}
+        owned_clipboard_win: int | None = None
+        clipboard_atom = self._atoms.intern("CLIPBOARD")
         try:
             init_hdr = _recv_exact(conn, 12)
             if init_hdr is None:
@@ -363,19 +398,42 @@ class X11ClipboardServer:
                 conn.sendall(self._build_setup_failure(endian, b"Authorization required"))
                 return
 
-            conn.sendall(self._build_setup_success(endian))
+            resource_id_base = self._alloc_resource_id_base()
+            conn.sendall(self._build_setup_success(endian, resource_id_base))
             # Handshake authenticated; clear handshake timeout for long-lived
             # clipboard client connections.
             conn.settimeout(None)
 
             seq = 0
-            clipboard_atom = self._atoms.intern("CLIPBOARD")
             utf8_atom = self._atoms.intern("UTF8_STRING")
             incr_atom = self._atoms.intern("INCR")
             write_prop_atom = self._atoms.intern("IDC_WRITE_PROP")
             incr_writing = False
             incr_chunks = bytearray()
             incr_overflowed = False
+
+            def _release_clipboard_owner(current_seq: int) -> None:
+                nonlocal owned_clipboard_win
+                owner_win = owned_clipboard_win
+                if owner_win is None:
+                    return
+                owned_clipboard_win = None
+                with self._lock:
+                    if self._selection_owners.get(clipboard_atom) == owner_win:
+                        self._selection_owners[clipboard_atom] = _VIRTUAL_OWNER_WINDOW
+                # Send SelectionClear (event code 29) so tools like xclip -i exit
+                # and arboard/clipboard-rs clients stop serving stale local data.
+                conn.sendall(
+                    struct.pack(
+                        endian + "BBHIII16x",
+                        29,  # SelectionClear
+                        0,
+                        current_seq,
+                        _x11_timestamp_ms(),
+                        owner_win,
+                        clipboard_atom,
+                    )
+                )
 
             while not self._stop_event.is_set():
                 req_hdr = _recv_exact(conn, 4)
@@ -467,9 +525,11 @@ class X11ClipboardServer:
                                 if not incr_overflowed:
                                     self._backend.write_text(completed)
                                 incr_overflowed = False
+                                _release_clipboard_owner(seq)
                         else:
                             # Single-shot transfer (including empty string to clear clipboard).
                             self._backend.write_text(new_data)
+                            _release_clipboard_owner(seq)
                     else:
                         if mode == 0:  # Replace
                             properties[(win, prop)] = (ptype, fmt, new_data)
@@ -559,6 +619,7 @@ class X11ClipboardServer:
                         0,
                         _VIRTUAL_OWNER_WINDOW,
                     ):
+                        owned_clipboard_win = owner
                         conn.sendall(
                             struct.pack(
                                 endian + "BBHIIIIII4x",
@@ -613,11 +674,19 @@ class X11ClipboardServer:
                         struct.pack(endian + "BBHIBBBB20x", 1, 0, seq, 0, 0, 0, 0, 0)
                     )
 
-                # CreateWindow (1), DestroyWindow (4), SendEvent (25), NoOp (127),
-                # and other reply-less opcodes are safely acknowledged with no reply.
+                elif opcode not in _NO_REPLY_OPCODES:
+                    # Reply with BadImplementation (code 17) so X11 GUI apps
+                    # sending unsupported requests fail fast instead of hanging.
+                    conn.sendall(
+                        struct.pack(endian + "BBHIHB21x", 0, 17, seq, 0, 0, opcode)
+                    )
         except OSError:
             return
         finally:
+            if owned_clipboard_win is not None:
+                with self._lock:
+                    if self._selection_owners.get(clipboard_atom) == owned_clipboard_win:
+                        self._selection_owners[clipboard_atom] = _VIRTUAL_OWNER_WINDOW
             with contextlib.suppress(OSError):
                 conn.close()
 
