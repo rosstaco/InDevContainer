@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "idc-devcontainer",
+  "name": "Devcontainer (idc)",
+  "description": "Connect to this repository's VS Code devcontainer via idc orca.",
+  "create": "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" idc orca --recipe-json \"$ORCA_REPO_PATH\"",
+  "suspend": "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" idc orca --stop \"$ORCA_REPO_PATH\"",
+  "resume": "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" idc orca --recipe-json \"$ORCA_REPO_PATH\"",
+  "destroy": "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" idc orca --stop \"$ORCA_REPO_PATH\""
+}
