@@ -113,13 +113,24 @@ def _fake_orca_dispatch(args: list[str], *, allow_envs: list[str] | None = None)
 
 
 class TestFleetHttpServer:
-    def _start_server(self, *, allow_local: bool = False):
-        token = "test-secret-token"
-        service = fleet.OrcaFleetService("/fake/orca", allow_local=allow_local)
-        server = fleet.build_fleet_server(service, token, port=0)
+    def _start_server(
+        self,
+        *,
+        allow_local: bool = False,
+        config_path: Path | None = None,
+        caller_env: str = "bhyve-watering-iq",
+    ):
+        boot_secret = "test-boot-secret"
+        service = fleet.OrcaFleetService(
+            "/fake/orca",
+            allow_local=allow_local,
+            config_path=config_path,
+        )
+        server = fleet.build_fleet_server(service, boot_secret, port=0)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
+        token = fleet.make_container_token(boot_secret, caller_env)
         return server, port, token
 
     def test_requires_bearer_token_and_blocks_local_by_default(self):
@@ -143,6 +154,15 @@ class TestFleetHttpServer:
                 urllib.request.urlopen(req, timeout=3)
             assert exc.value.code == 401
 
+            # Raw boot secret without per-container HMAC binding -> 401
+            req_raw = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/agents",
+                headers={"Authorization": "Bearer test-boot-secret"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req_raw, timeout=3)
+            assert exc.value.code == 401
+
             # Valid token targeting `local` -> 403 Forbidden
             with patch(
                 "indevcontainer.fleet._run_orca_json",
@@ -160,6 +180,79 @@ class TestFleetHttpServer:
                 with pytest.raises(urllib.error.HTTPError) as exc:
                     urllib.request.urlopen(req_local, timeout=3)
                 assert exc.value.code == 403
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_sender_is_derived_from_token_and_acls_block_denied_peers(self, tmp_path):
+        cfg_path = tmp_path / "orca.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "fleet_deny": ["ai_finance_advisor"],
+                    "fleet_allow": {"bhyve-watering-iq": ["3D_Printing"]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        server, port, token = self._start_server(
+            allow_local=False,
+            config_path=cfg_path,
+            caller_env="bhyve-watering-iq",
+        )
+        sent_commands: list[list[str]] = []
+
+        def fake_run(_bin: str, args: list[str], **_kw):
+            sent_commands.append(args)
+            return _fake_orca_dispatch(
+                args,
+                allow_envs=["3D_Printing", "bhyve-watering-iq", "ai_finance_advisor", "mazda"],
+            )
+
+        try:
+            with patch("indevcontainer.fleet._run_orca_json", side_effect=fake_run):
+                # Denied / non-allowlisted peers are hidden from GET /v1/agents
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/agents",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    listed = json.loads(resp.read())
+                assert set(listed["environments"]) == {"3D_Printing", "bhyve-watering-iq"}
+
+                # Direct access to denied peer -> 403 Forbidden
+                req_fin = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/read?env=ai_finance_advisor",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc:
+                    urllib.request.urlopen(req_fin, timeout=5)
+                assert exc.value.code == 403
+
+                # Spoofed `from` is ignored — sender comes from the authenticated token
+                send_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/send",
+                    data=json.dumps(
+                        {
+                            "env": "3D_Printing",
+                            "message": "Hello",
+                            "from": "spoofed-admin",
+                            "wait": False,
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(send_req, timeout=5) as resp:
+                    assert json.loads(resp.read())["ok"] is True
+
+                send_calls = [c for c in sent_commands if "send" in c]
+                assert len(send_calls) == 1
+                assert "[from bhyve-watering-iq] Hello" in send_calls[0]
+                assert "spoofed-admin" not in " ".join(send_calls[0])
         finally:
             server.shutdown()
             server.server_close()
@@ -347,6 +440,66 @@ class TestFleetHttpServer:
         assert "term_abc" in term_sends[0]
         assert "[from bhyve-watering-iq] Send specs" in term_sends[0]
 
+    def test_terminal_send_sanitizes_control_chars_blocks_interrupt_and_caps_length(self):
+        service = fleet.OrcaFleetService("/fake/orca", allow_local=False)
+        calls: list[list[str]] = []
+
+        def fake_run(_bin: str, args: list[str], **_kw):
+            calls.append(args)
+            if args[:2] == ["environment", "list"]:
+                return (
+                    0,
+                    {"ok": True, "result": {"environments": [{"id": "id-3d", "name": "3D_Printing"}]}},
+                    "",
+                )
+            if args[:4] == ["--environment", "3D_Printing", "agent", "list"]:
+                return (
+                    0,
+                    {
+                        "ok": True,
+                        "result": {
+                            "agents": [
+                                {
+                                    "orcaSessionId": "sess-term-1",
+                                    "terminalHandle": "term_abc",
+                                    "kind": "terminal",
+                                    "agent": "copilot",
+                                    "state": "done",
+                                    "updatedAt": 1000,
+                                }
+                            ]
+                        },
+                    },
+                    "",
+                )
+            if args[:4] == ["--environment", "3D_Printing", "terminal", "send"]:
+                return (0, {"ok": True, "result": {"stage": "turn_started"}}, "")
+            return (0, {"ok": True, "result": {"entries": []}}, "")
+
+        with patch("indevcontainer.fleet._run_orca_json", side_effect=fake_run):
+            # Interrupting a peer terminal agent is refused
+            with pytest.raises(PermissionError):
+                service.send_message("3D_Printing", "stop", caller_env="bhyve", now=True, wait=False)
+
+            # Oversized message is rejected
+            with pytest.raises(ValueError, match="maximum length"):
+                service.send_message("3D_Printing", "x" * 20_000, caller_env="bhyve", wait=False)
+
+            # ANSI escapes and control bytes are stripped before terminal send
+            res = service.send_message(
+                "3D_Printing",
+                "\x1b[31mhi\x03\x00\nworld\x1b]0;evil\x07",
+                caller_env="bhyve",
+                wait=False,
+            )
+
+        assert res["ok"] is True
+        term_sends = [c for c in calls if "terminal" in c and "send" in c]
+        assert len(term_sends) == 1
+        text_idx = term_sends[0].index("--text") + 1
+        assert term_sends[0][text_idx] == "[from bhyve] hi world"
+        assert "--interrupt" not in term_sends[0]
+
 
 class TestContainerProvisioning:
     def test_provision_fleet_installs_cli_env_and_copilot_skill(self, tmp_path):
@@ -361,16 +514,21 @@ class TestContainerProvisioning:
             ok = fleet.provision_fleet_in_container(
                 ctx,
                 "bhyve-watering-iq",
-                {"port": 47461, "token": "tok-abc"},
+                {"port": 47461, "token": "boot-secret-abc"},
             )
         assert ok is True
         assert len(calls) == 3
         assert calls[0][0] == "0"
-        assert "/usr/local/bin/pir" in calls[0][1]
+        assert "mktemp" in calls[0][1]
+        assert 'mv -f "$tmp" "$dir/pir"' in calls[0][1]
         assert calls[1][0] == "vscode"
-        assert b"PIR_URL=http://host.docker.internal:47461" in (calls[1][2] or b"")
-        assert b"PIR_ENV=bhyve-watering-iq" in (calls[1][2] or b"")
-        assert ".copilot/skills/pir-fleet/SKILL.md" in calls[2][1]
+        env_bytes = calls[1][2] or b""
+        expected_tok = fleet.make_container_token("boot-secret-abc", "bhyve-watering-iq").encode()
+        assert b"PIR_URL=http://host.docker.internal:47461" in env_bytes
+        assert b"PIR_TOKEN=" + expected_tok in env_bytes
+        assert b"boot-secret-abc" not in env_bytes
+        assert b"PIR_ENV=bhyve-watering-iq" in env_bytes
+        assert "skills/pir-fleet" in calls[2][1]
         assert b"name: pir-fleet" in (calls[2][2] or b"")
 
     def test_provision_fleet_for_orca_syncs_other_containers_on_fresh_relay(self, tmp_path):

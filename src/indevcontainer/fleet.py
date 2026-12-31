@@ -26,8 +26,10 @@ Security boundary:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import contextlib
+import hashlib
 import hmac
 import importlib.resources
 import json
@@ -49,6 +51,7 @@ from urllib.parse import parse_qs, urlparse
 
 from indevcontainer.orca import (
     find_host_orca_cli,
+    get_orca_config_path,
     get_orca_state_dir,
     is_tunnel_alive,
     read_tunnel_state,
@@ -58,9 +61,15 @@ from indevcontainer.shell import ContainerExec, prepare_container_exec
 DEFAULT_FLEET_PORT = 47461
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _MAX_BODY_BYTES = 256 * 1024
+_MAX_MESSAGE_CHARS = 16_384
 _DEFAULT_WAIT_TIMEOUT = 120
 _MAX_WAIT_TIMEOUT = 600
+_TOKEN_PREFIX = "pir1"
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +313,74 @@ def _sanitize_sender(sender: str | None) -> str:
     return cleaned[:64] or "peer"
 
 
+def sanitize_terminal_message(text: str) -> str:
+    """Strip ANSI/OSC escapes and control bytes and normalize newlines for TUI submission."""
+    stripped = _ANSI_ESCAPE_RE.sub("", text)
+    stripped = _CONTROL_CHARS_RE.sub("", stripped)
+    # Collapse line breaks/tabs to single spaces so terminal paste submits one clean prompt.
+    stripped = re.sub(r"[\r\n\t]+", " ", stripped)
+    return stripped.strip()
+
+
+def make_container_token(boot_secret: str, env_name: str) -> str:
+    """Derive a per-container bearer token cryptographically bound to *env_name*."""
+    env_b64 = base64.urlsafe_b64encode(env_name.encode()).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        boot_secret.encode(),
+        f"{_TOKEN_PREFIX}:{env_name}".encode(),
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{_TOKEN_PREFIX}.{env_b64}.{sig_b64}"
+
+
+def verify_container_token(boot_secret: str, supplied: str) -> str | None:
+    """Verify a per-container bearer token and return its bound ``env_name`` (or ``None``)."""
+    parts = supplied.split(".")
+    if len(parts) != 3 or parts[0] != _TOKEN_PREFIX:
+        return None
+    env_b64, _sig_b64 = parts[1], parts[2]
+    if not env_b64 or not _sig_b64:
+        return None
+    try:
+        padded = env_b64 + "=" * (-len(env_b64) % 4)
+        env_name = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not env_name or len(env_name) > 128:
+        return None
+    expected = make_container_token(boot_secret, env_name)
+    if not hmac.compare_digest(supplied, expected):
+        return None
+    return env_name
+
+
+def _load_fleet_acls(config_path: Path | None = None) -> tuple[set[str], dict[str, set[str]]]:
+    """Read optional ``fleet_deny`` and ``fleet_allow`` ACLs from ``~/.config/idc/orca.json``."""
+    cfg_path = config_path if config_path is not None else get_orca_config_path()
+    if not cfg_path.is_file():
+        return (set(), {})
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return (set(), {})
+    if not isinstance(data, dict):
+        return (set(), {})
+
+    deny: set[str] = set()
+    raw_deny = data.get("fleet_deny")
+    if isinstance(raw_deny, list):
+        deny = {item for item in raw_deny if isinstance(item, str) and item}
+
+    allow: dict[str, set[str]] = {}
+    raw_allow = data.get("fleet_allow")
+    if isinstance(raw_allow, dict):
+        for caller, targets in raw_allow.items():
+            if isinstance(caller, str) and isinstance(targets, list):
+                allow[caller] = {t for t in targets if isinstance(t, str) and t}
+    return (deny, allow)
+
+
 def _extract_last_assistant_message(entries: list[dict[str, Any]]) -> str | None:
     for entry in reversed(entries):
         if (
@@ -319,11 +396,37 @@ def _extract_last_assistant_message(entries: list[dict[str, Any]]) -> str | None
 class OrcaFleetService:
     """Strictly scoped Orca agent-messaging backend for the fleet relay."""
 
-    def __init__(self, orca_bin: str, *, allow_local: bool = False) -> None:
+    def __init__(
+        self,
+        orca_bin: str,
+        *,
+        allow_local: bool = False,
+        config_path: Path | None = None,
+    ) -> None:
         self.orca_bin = orca_bin
         self.allow_local = allow_local
+        self.config_path = config_path
 
-    def list_allowed_environments(self) -> list[str]:
+    def _is_peer_permitted(
+        self,
+        target_env: str,
+        caller_env: str | None,
+        deny: set[str],
+        allow: dict[str, set[str]],
+    ) -> bool:
+        if caller_env is None:
+            return True
+        if caller_env == target_env:
+            return True
+        if target_env in deny:
+            return False
+        if caller_env in allow:
+            return target_env in allow[caller_env]
+        if "*" in allow:
+            return target_env in allow["*"]
+        return True
+
+    def list_allowed_environments(self, *, caller_env: str | None = None) -> list[str]:
         rc, data, _err = _run_orca_json(self.orca_bin, ["environment", "list", "--json"], timeout=10)
         names: list[str] = []
         if rc == 0 and data and data.get("ok"):
@@ -334,20 +437,30 @@ class OrcaFleetService:
                     names.append(name)
         if self.allow_local:
             names.append("local")
+        if caller_env is not None:
+            deny, allow = _load_fleet_acls(self.config_path)
+            names = [n for n in names if self._is_peer_permitted(n, caller_env, deny, allow)]
         return names
 
-    def _validate_env(self, env_name: str) -> str:
-        allowed = self.list_allowed_environments()
-        if env_name not in allowed:
-            if env_name == "local" and not self.allow_local:
-                raise PermissionError(
-                    "Targeting 'local' (host macOS) is disabled by default; "
-                    "restart the host relay with `idc fleet start --allow-local` to opt in."
-                )
+    def _validate_env(self, env_name: str, *, caller_env: str | None = None) -> str:
+        all_known = self.list_allowed_environments(caller_env=None)
+        if env_name == "local" and not self.allow_local:
+            raise PermissionError(
+                "Targeting 'local' (host macOS) is disabled by default; "
+                "restart the host relay with `idc fleet start --allow-local` to opt in."
+            )
+        if env_name not in all_known:
+            visible = self.list_allowed_environments(caller_env=caller_env)
             raise LookupError(
                 f"Unknown or unavailable environment {env_name!r}. "
-                f"Available environments: {', '.join(allowed) or '(none)'}"
+                f"Available environments: {', '.join(visible) or '(none)'}"
             )
+        if caller_env is not None:
+            deny, allow = _load_fleet_acls(self.config_path)
+            if not self._is_peer_permitted(env_name, caller_env, deny, allow):
+                raise PermissionError(
+                    f"Peer '{caller_env}' is not permitted to access environment '{env_name}'."
+                )
         return env_name
 
     def _list_agents_in_env(self, env_name: str) -> tuple[list[dict[str, Any]], str | None]:
@@ -383,8 +496,17 @@ class OrcaFleetService:
             )
         return (out, None)
 
-    def list_agents(self, env_filter: str | None = None) -> dict[str, Any]:
-        envs = [self._validate_env(env_filter)] if env_filter else self.list_allowed_environments()
+    def list_agents(
+        self,
+        env_filter: str | None = None,
+        *,
+        caller_env: str | None = None,
+    ) -> dict[str, Any]:
+        envs = (
+            [self._validate_env(env_filter, caller_env=caller_env)]
+            if env_filter
+            else self.list_allowed_environments(caller_env=caller_env)
+        )
 
         agents: list[dict[str, Any]] = []
         unreachable: list[dict[str, str]] = []
@@ -474,8 +596,9 @@ class OrcaFleetService:
         session_id: str | None = None,
         *,
         limit: int = 10,
+        caller_env: str | None = None,
     ) -> dict[str, Any]:
-        env = self._validate_env(env_name)
+        env = self._validate_env(env_name, caller_env=caller_env)
         resolved_sid = session_id
         if resolved_sid:
             if not _SESSION_ID_RE.match(resolved_sid):
@@ -527,8 +650,9 @@ class OrcaFleetService:
         request_id: str,
         *,
         timeout: int = _DEFAULT_WAIT_TIMEOUT,
+        caller_env: str | None = None,
     ) -> dict[str, Any]:
-        env = self._validate_env(env_name)
+        env = self._validate_env(env_name, caller_env=caller_env)
         if not _REQUEST_ID_RE.match(request_id):
             raise ValueError("Invalid requestId format")
         bounded_timeout = max(1, min(int(timeout), _MAX_WAIT_TIMEOUT))
@@ -567,16 +691,20 @@ class OrcaFleetService:
         *,
         session_id: str | None = None,
         sender: str | None = None,
+        caller_env: str | None = None,
         now: bool = False,
         wait: bool = True,
         timeout: int = _DEFAULT_WAIT_TIMEOUT,
         launch_if_none: bool = False,
     ) -> dict[str, Any]:
-        env = self._validate_env(env_name)
+        env = self._validate_env(env_name, caller_env=caller_env)
         body = message.strip()
         if not body:
             raise ValueError("Message cannot be empty")
-        tag = _sanitize_sender(sender)
+        if len(body) > _MAX_MESSAGE_CHARS:
+            raise ValueError(f"Message exceeds maximum length of {_MAX_MESSAGE_CHARS} characters")
+        effective_sender = caller_env if caller_env is not None else sender
+        tag = _sanitize_sender(effective_sender)
         prefixed = f"[from {tag}] {body}"
 
         resolved_sid = session_id
@@ -626,9 +754,15 @@ class OrcaFleetService:
         # Terminal-backed agents (e.g. Copilot CLI in TUI mode) accept input via
         # `orca terminal send --terminal <handle> --text ... --enter --wait-submit`.
         if target_agent is not None and target_agent.get("kind") == "terminal":
+            if now:
+                raise PermissionError("Interrupting a peer terminal agent (--now) is not permitted.")
             term_handle = target_agent.get("terminalHandle")
             if not isinstance(term_handle, str) or not term_handle:
                 raise RuntimeError(f"Terminal agent {resolved_sid} has no live terminalHandle")
+            safe_body = sanitize_terminal_message(body)
+            if not safe_body:
+                raise ValueError("Message contains no printable text after control-character sanitization")
+            term_prefixed = f"[from {tag}] {safe_body}"
             baseline_updated = target_agent.get("updatedAt") or 0
             baseline_reply: str | None = None
             with contextlib.suppress(RuntimeError, LookupError):
@@ -642,14 +776,12 @@ class OrcaFleetService:
                 "--terminal",
                 term_handle,
                 "--text",
-                prefixed,
+                term_prefixed,
                 "--enter",
                 "--wait-submit",
                 "10",
                 "--json",
             ]
-            if now:
-                cmd.append("--interrupt")
             rc, data, err = _run_orca_json(self.orca_bin, cmd, timeout=30)
             if rc != 0 or not data or not data.get("ok"):
                 raise RuntimeError(err or "orca terminal send failed")
@@ -733,7 +865,7 @@ class OrcaFleetService:
 
 def build_fleet_server(
     service: OrcaFleetService,
-    token: str,
+    boot_secret: str,
     *,
     port: int | None = None,
 ) -> ThreadingHTTPServer:
@@ -755,17 +887,18 @@ def build_fleet_server(
             self.end_headers()
             self.wfile.write(body)
 
-        def _check_auth(self) -> bool:
+        def _authenticate(self) -> str | None:
             header = self.headers.get("Authorization", "")
             prefix = "Bearer "
             if not header.startswith(prefix):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
-                return False
+                return None
             supplied = header[len(prefix) :].strip()
-            if not hmac.compare_digest(supplied, token):
+            caller_env = verify_container_token(boot_secret, supplied)
+            if caller_env is None:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
-                return False
-            return True
+                return None
+            return caller_env
 
         def _read_json_body(self) -> dict[str, Any]:
             raw_len = self.headers.get("Content-Length", "0")
@@ -796,13 +929,17 @@ def build_fleet_server(
             if parsed.path == "/health":
                 self._send_json(HTTPStatus.OK, {"ok": True, "pid": os.getpid()})
                 return
-            if not self._check_auth():
+            caller_env = self._authenticate()
+            if caller_env is None:
                 return
             query = parse_qs(parsed.query)
             try:
                 if parsed.path == "/v1/agents":
                     env_filter = (query.get("env") or [None])[0]
-                    self._send_json(HTTPStatus.OK, service.list_agents(env_filter))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        service.list_agents(env_filter, caller_env=caller_env),
+                    )
                     return
                 if parsed.path == "/v1/read":
                     env_name = (query.get("env") or [""])[0]
@@ -816,7 +953,7 @@ def build_fleet_server(
                         raise ValueError("limit must be an integer") from exc
                     self._send_json(
                         HTTPStatus.OK,
-                        service.read_agent(env_name, sid, limit=limit),
+                        service.read_agent(env_name, sid, limit=limit, caller_env=caller_env),
                     )
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -825,7 +962,8 @@ def build_fleet_server(
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if not self._check_auth():
+            caller_env = self._authenticate()
+            if caller_env is None:
                 return
             try:
                 body = self._read_json_body()
@@ -836,13 +974,15 @@ def build_fleet_server(
                         raise ValueError("Missing required field: env")
                     if not isinstance(message, str) or not message.strip():
                         raise ValueError("Missing required field: message")
+                    # Always derive sender from the authenticated per-container token;
+                    # ignore any client-supplied `from` to prevent sender spoofing.
                     res = service.send_message(
                         env_name,
                         message,
                         session_id=body.get("sessionId")
                         if isinstance(body.get("sessionId"), str)
                         else None,
-                        sender=body.get("from") if isinstance(body.get("from"), str) else None,
+                        caller_env=caller_env,
                         now=bool(body.get("now", False)),
                         wait=bool(body.get("wait", True)),
                         timeout=int(body.get("timeout", _DEFAULT_WAIT_TIMEOUT)),
@@ -861,6 +1001,7 @@ def build_fleet_server(
                         env_name,
                         req_id,
                         timeout=int(body.get("timeout", _DEFAULT_WAIT_TIMEOUT)),
+                        caller_env=caller_env,
                     )
                     self._send_json(HTTPStatus.OK, res)
                     return
@@ -1230,6 +1371,57 @@ def _exec_container_script(
         return None
 
 
+_ROOT_SAFE_INSTALL_PIR = """set -eu
+dir=/usr/local/bin
+[ -d "$dir" ] && [ ! -L "$dir" ]
+owner=$(stat -c '%u' "$dir")
+mode=$(stat -c '%a' "$dir")
+[ "$owner" = "0" ]
+# Refuse group/world-writable directories before writing as root (POSIX octal).
+[ $((0$mode & 022)) -eq 0 ]
+tmp=$(mktemp "$dir/.pir.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+chmod 0755 "$tmp"
+mv -f "$tmp" "$dir/pir"
+trap - EXIT
+"""
+
+_USER_ATOMIC_INSTALL_PIR = """set -eu
+dir="$HOME/.local/bin"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.pir.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+chmod 0755 "$tmp"
+mv -f "$tmp" "$dir/pir"
+trap - EXIT
+"""
+
+_USER_ATOMIC_WRITE_ENV = """set -eu
+dir="$HOME/.local/share/idc-fleet"
+umask 077
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.env.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+chmod 0600 "$tmp"
+mv -f "$tmp" "$dir/env"
+trap - EXIT
+"""
+
+_USER_ATOMIC_WRITE_SKILL = """set -eu
+dir="$HOME/.copilot/skills/pir-fleet"
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.SKILL.md.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$dir/SKILL.md"
+trap - EXIT
+"""
+
+
 def provision_fleet_in_container(
     ctx: ContainerExec,
     env_name: str,
@@ -1237,50 +1429,49 @@ def provision_fleet_in_container(
 ) -> bool:
     """Install ``pir`` CLI, per-container relay config, and Copilot skill inside *ctx*."""
     port = relay_state.get("port")
-    token = relay_state.get("token")
-    if not isinstance(port, int) or not isinstance(token, str) or not token:
+    boot_secret = relay_state.get("token")
+    if not isinstance(port, int) or not isinstance(boot_secret, str) or not boot_secret:
         return False
 
-    # 1. Install `pir` into /usr/local/bin/pir (root) so it's on every shell's PATH;
-    #    fall back to $HOME/.local/bin/pir if root exec is unavailable.
-    cli_bytes = PIR_CLI_SCRIPT.encode("utf-8")
+    # 1. Atomically install `pir` into /usr/local/bin/pir (root, refusing symlinked or
+    #    non-root/writable directories); fall back to $HOME/.local/bin/pir.
+    cli_bytes = PIR_CLI_SCRIPT.encode()
     cli_proc = _exec_container_script(
         ctx.container_id,
-        "cat > /usr/local/bin/pir && chmod 0755 /usr/local/bin/pir",
+        _ROOT_SAFE_INSTALL_PIR,
         user="0",
         stdin_bytes=cli_bytes,
     )
     if cli_proc is None or cli_proc.returncode != 0:
         cli_proc = _exec_container_script(
             ctx.container_id,
-            'mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/pir" && chmod 0755 "$HOME/.local/bin/pir"',
+            _USER_ATOMIC_INSTALL_PIR,
             user=ctx.exec_user,
             stdin_bytes=cli_bytes,
         )
         if cli_proc is None or cli_proc.returncode != 0:
             return False
 
-    # 2. Write per-container env file (0600) with host.docker.internal URL + token.
+    # 2. Derive a per-container bearer token bound to env_name and write 0600 atomically.
+    container_token = make_container_token(boot_secret, env_name)
     env_content = (
         f"PIR_URL={shlex.quote(f'http://host.docker.internal:{port}')}\n"
-        f"PIR_TOKEN={shlex.quote(token)}\n"
+        f"PIR_TOKEN={shlex.quote(container_token)}\n"
         f"PIR_ENV={shlex.quote(env_name)}\n"
     ).encode()
     env_proc = _exec_container_script(
         ctx.container_id,
-        'mkdir -p "$HOME/.local/share/idc-fleet" && umask 077 && '
-        'cat > "$HOME/.local/share/idc-fleet/env" && chmod 0600 "$HOME/.local/share/idc-fleet/env"',
+        _USER_ATOMIC_WRITE_ENV,
         user=ctx.exec_user,
         stdin_bytes=env_content,
     )
     if env_proc is None or env_proc.returncode != 0:
         return False
 
-    # 3. Inject Copilot skill into $HOME/.copilot/skills/pir-fleet/SKILL.md.
+    # 3. Atomically inject Copilot skill into $HOME/.copilot/skills/pir-fleet/SKILL.md.
     skill_proc = _exec_container_script(
         ctx.container_id,
-        'mkdir -p "$HOME/.copilot/skills/pir-fleet" && '
-        'cat > "$HOME/.copilot/skills/pir-fleet/SKILL.md"',
+        _USER_ATOMIC_WRITE_SKILL,
         user=ctx.exec_user,
         stdin_bytes=load_pir_skill_md().encode(),
     )
