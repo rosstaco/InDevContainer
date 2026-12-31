@@ -24,8 +24,8 @@ class TestNoSubcommand:
         assert exc.value.code == 0
         out = capsys.readouterr().out
         assert "usage:" in out.lower()
-        # All six subcommands should appear in the help output.
-        for cmd in ("code", "init", "shell", "copilot", "doctor", "update"):
+        # All seven subcommands should appear in the help output.
+        for cmd in ("code", "init", "shell", "copilot", "orca", "doctor", "update"):
             assert cmd in out
 
 
@@ -313,6 +313,170 @@ class TestShellDispatch:
         out = capsys.readouterr().out
         assert "--shell" in out
         assert "devcontainer" in out.lower()
+
+
+class TestOrcaDispatch:
+    """Dispatch tests for ``idc orca``."""
+
+    def test_orca_no_args(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["idc", "orca"])
+        with (
+            patch("indevcontainer.orca.run_orca", return_value=0) as m_run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        m_run.assert_called_once_with(
+            ".",
+            port=None,
+            name=None,
+            no_pair=False,
+            orca_version=None,
+            upgrade=False,
+            stop=False,
+            foreground=False,
+            recipe_json=False,
+            status=False,
+            launcher=None,
+            set_launcher=None,
+            insiders=False,
+        )
+
+    def test_orca_with_all_flags(self, monkeypatch):
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "idc",
+                "orca",
+                "./proj",
+                "--port",
+                "42000",
+                "--name",
+                "my-dev",
+                "--no-pair",
+                "--orca-version",
+                "1.4.327",
+                "--upgrade",
+                "--foreground",
+                "--recipe-json",
+                "--launcher",
+                "vscode",
+                "--insiders",
+            ],
+        )
+        with (
+            patch("indevcontainer.orca.run_orca", return_value=0) as m_run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        m_run.assert_called_once_with(
+            "./proj",
+            port=42000,
+            name="my-dev",
+            no_pair=True,
+            orca_version="1.4.327",
+            upgrade=True,
+            stop=False,
+            foreground=True,
+            recipe_json=True,
+            status=False,
+            launcher="vscode",
+            set_launcher=None,
+            insiders=True,
+        )
+
+    def test_orca_stop_flag(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["idc", "orca", "--stop"])
+        with (
+            patch("indevcontainer.orca.run_orca", return_value=0) as m_run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        m_run.assert_called_once_with(
+            ".",
+            port=None,
+            name=None,
+            no_pair=False,
+            orca_version=None,
+            upgrade=False,
+            stop=True,
+            foreground=False,
+            recipe_json=False,
+            status=False,
+            launcher=None,
+            set_launcher=None,
+            insiders=False,
+        )
+
+    def test_orca_status_flag(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["idc", "orca", "--status"])
+        with (
+            patch("indevcontainer.orca.run_orca", return_value=0) as m_run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        m_run.assert_called_once_with(
+            ".",
+            port=None,
+            name=None,
+            no_pair=False,
+            orca_version=None,
+            upgrade=False,
+            stop=False,
+            foreground=False,
+            recipe_json=False,
+            status=True,
+            launcher=None,
+            set_launcher=None,
+            insiders=False,
+        )
+
+    def test_orca_set_launcher_flag(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["idc", "orca", "./proj", "--set-launcher", "vscode"])
+        with (
+            patch("indevcontainer.orca.run_orca", return_value=0) as m_run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 0
+        m_run.assert_called_once_with(
+            "./proj",
+            port=None,
+            name=None,
+            no_pair=False,
+            orca_version=None,
+            upgrade=False,
+            stop=False,
+            foreground=False,
+            recipe_json=False,
+            status=False,
+            launcher=None,
+            set_launcher="vscode",
+            insiders=False,
+        )
+
+    @pytest.mark.parametrize("bad_port", ["0", "-1", "70000"])
+    def test_orca_invalid_port_rejected(self, monkeypatch, bad_port):
+        monkeypatch.setattr("sys.argv", ["idc", "orca", "--port", bad_port])
+        with (
+            patch("indevcontainer.orca.run_orca") as m_run,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 2
+        m_run.assert_not_called()
+
+    def test_orca_exit_code_forwarded(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["idc", "orca"])
+        with (
+            patch("indevcontainer.orca.run_orca", return_value=1),
+            pytest.raises(SystemExit) as exc,
+        ):
+            cli.main()
+        assert exc.value.code == 1
 
 
 class TestCopilotDispatch:

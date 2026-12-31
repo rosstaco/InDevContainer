@@ -624,14 +624,8 @@ def _prompt_yes_no(question: str, *, default_yes: bool) -> bool:
     return False
 
 
-def _prompt_start_stopped(container_id: str, host_path: str | Path) -> bool:
-    """Prompt to start a stopped container and run ``docker start`` if accepted."""
-    if not _prompt_yes_no(
-        f"idc: devcontainer for {host_path} is stopped. Start it now?",
-        default_yes=True,
-    ):
-        return False
-
+def _start_stopped_container(container_id: str) -> bool:
+    """Run ``docker start <container_id>`` and report status to stderr."""
     short_id = container_id[:12]
     print(f"idc: starting container {short_id}...", file=sys.stderr)
     try:
@@ -654,6 +648,16 @@ def _prompt_start_stopped(container_id: str, host_path: str | Path) -> bool:
 
     print("idc: container started", file=sys.stderr)
     return True
+
+
+def _prompt_start_stopped(container_id: str, host_path: str | Path) -> bool:
+    """Prompt to start a stopped container and run ``docker start`` if accepted."""
+    if not _prompt_yes_no(
+        f"idc: devcontainer for {host_path} is stopped. Start it now?",
+        default_yes=True,
+    ):
+        return False
+    return _start_stopped_container(container_id)
 
 
 def _obtain_or_install_cli() -> Path | None:
@@ -756,6 +760,7 @@ def prepare_container_exec(
     path: str,
     *,
     require_tty: bool = True,
+    auto_start_stopped: bool = False,
 ) -> ContainerExec | None:
     """Resolve everything ``docker exec`` needs for the devcontainer at *path*.
 
@@ -813,7 +818,10 @@ def prepare_container_exec(
 
     is_interactive = sys.stdin.isatty() and sys.stdout.isatty()
 
-    if lookup.state in ("stopped", "missing") and not is_interactive:
+    if (
+        (lookup.state == "missing" or (lookup.state == "stopped" and not auto_start_stopped))
+        and not is_interactive
+    ):
         if lookup.state == "stopped":
             print(
                 f"idc: devcontainer for {main_repo} exists but is stopped — "
@@ -831,7 +839,7 @@ def prepare_container_exec(
         return None
 
     if require_tty and not is_interactive:
-        # state == "running" but no TTY — caller wanted an interactive exec.
+        # state == "running" (or auto-started) but no TTY — caller wanted an interactive exec.
         print(
             "idc: this command requires an interactive terminal",
             file=sys.stderr,
@@ -843,7 +851,12 @@ def prepare_container_exec(
         if stopped_id is None:  # pragma: no cover - defensive
             print("idc: container lookup returned no id", file=sys.stderr)
             return None
-        if not _prompt_start_stopped(stopped_id, main_repo):
+        started = (
+            _start_stopped_container(stopped_id)
+            if auto_start_stopped
+            else _prompt_start_stopped(stopped_id, main_repo)
+        )
+        if not started:
             return None
         container_id: str = stopped_id
     elif lookup.state == "missing":
