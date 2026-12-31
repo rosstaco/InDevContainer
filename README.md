@@ -37,6 +37,9 @@ idc shell
 # Run the GitHub Copilot CLI inside the running devcontainer
 idc copilot update && idc copilot --yolo
 
+# Run an Orca headless server inside the devcontainer and pair it with host Orca
+idc orca
+
 # Run any other command inside the running devcontainer (claude, uv, just, rg, ...)
 idc claude
 idc uv run pytest
@@ -154,9 +157,53 @@ The first argument is treated as the project path only if it looks like a path (
 
 `copilot` must be installed inside the container — `idc copilot` does a fast `command -v copilot` probe first and fails with a hint if it's missing. Add it via a devcontainer Feature, or install it inside the container (for example, `npm install -g @github/copilot`).
 
+### `idc orca [<path>] [--launcher cli|vscode] [--set-launcher cli|vscode] [-i] [--foreground] [--recipe-json] [--status] [--stop] [--port PORT] [--name NAME] [--no-pair] [--orca-version VER] [--upgrade]`
+
+Install and run Orca's headless server (`orca-ide serve`) inside the project's devcontainer, bridge its loopback port to host `127.0.0.1` over `docker exec`, register the workspace repo, pair it with the host Orca desktop app automatically via `orca environment add`, and provision the sandbox-safe `pir` fleet CLI & Copilot skill inside the container.
+
+By default, `idc orca` brings the container up via `devcontainer up` (`--launcher cli`, running `initializeCommand` / `postStartCommand` hooks without opening VS Code) and runs the host TCP tunnel **detached in the background** so your terminal returns immediately (state and logs live in `~/.cache/idc/orca/`; per-repo launcher preferences live in `~/.config/idc/orca.json`).
+
+```bash
+idc orca                              # current directory; devcontainer up, start server, tunnel (detached), pair
+idc orca ./my-project                 # specific path
+idc orca --launcher vscode            # bring up via VS Code (`idc code`) instead of `devcontainer up`
+idc orca --set-launcher vscode        # save VS Code as the default launcher for this repo
+idc orca --foreground                 # keep the tunnel attached in the current terminal (Ctrl+C stops tunnel)
+idc orca --status                     # inspect background tunnel and in-container server status
+idc orca --stop                       # stop the background tunnel and in-container Orca server
+idc orca --recipe-json                # detached start + emit Orca VM recipe JSON on stdout
+idc orca --name my-env                # custom environment name in host Orca
+idc orca --port 42000                 # explicit localhost port
+idc orca --no-pair                    # print pairing link without calling `orca environment add`
+idc orca --upgrade                    # re-download / upgrade in-container orca-server
+```
+
+Requires no `devcontainer.json` port publishing or SSH daemon: `idc orca` verifies the official `stablyai/orca` Linux release tarball against `orca-server-sha256sums.txt`, installs it under `$HOME/.local/share/orca-server`, and forwards host `127.0.0.1` connections into container `127.0.0.1` via `socat` or the Node.js runtime bundled with `orca-server`. Re-running `idc orca` reattaches to an already-running in-container server so terminals and agent sessions persist.
+
+For native Orca UI integration (live **Devcontainer** and **`CLI`/`VS Code`** launcher pills, automatic sidebar de-duplication, Command Palette actions, and a **Devcontainer (idc)** workspace environment recipe), install the bundled Orca plugin in [`orca-plugin/`](orca-plugin/README.md):
+
+```bash
+orca plugin inspect ./orca-plugin
+orca plugin install ./orca-plugin --approve <fingerprint>
+```
+
+### `idc fleet [status|start|stop|sync|list] [<path>] [--port PORT] [--allow-local]`
+
+Manage the sandbox-safe cross-devcontainer agent messaging relay (`pir`). `idc orca` auto-starts the loopback-only (`127.0.0.1`, per-boot 256-bit bearer token) host relay, installs `/usr/local/bin/pir` inside each container, and injects the `pir-fleet` Copilot skill into `~/.copilot/skills/pir-fleet/SKILL.md`.
+
+```bash
+idc fleet status       # check whether the host relay daemon is running
+idc fleet start        # start the relay daemon and sync pir + skill to running containers
+idc fleet sync         # push updated pir CLI, token, and SKILL.md to all running containers
+idc fleet list         # list open agent sessions across paired devcontainers
+idc fleet stop         # stop the host relay daemon
+```
+
+Inside any connected devcontainer, agents (or you) can run `pir list`, `pir send <env> "<message>"`, `pir read <env>`, and `pir wait <env> <request_id>` to talk across containers (both ACP chats and TUI terminal agents) without exposing the macOS host (`local` is blocked with `403` unless started with `--allow-local`).
+
 ### `idc <command> [args...]` (run any command in the container)
 
-Any first token that is not one of the built-in subcommands (`code`, `init`, `shell`, `copilot`, `doctor`, `update`) runs directly inside the current directory's devcontainer via `docker exec` — sharing container discovery, auto-build/start, user/workdir resolution, SSH forwarding, and host-browser passthrough:
+Any first token that is not one of the built-in subcommands (`code`, `init`, `shell`, `copilot`, `orca`, `fleet`, `doctor`, `update`) runs directly inside the current directory's devcontainer via `docker exec` — sharing container discovery, auto-build/start, user/workdir resolution, SSH forwarding, and host-browser passthrough:
 
 ```bash
 idc claude                           # run Claude Code in the container
