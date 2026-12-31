@@ -15,8 +15,9 @@ Integrates [`idc orca`](../README.md) directly into Orca so you can launch, swit
    - Shows a compact **`CLI` / `VS Code`** launcher toggle pill right beside it to switch the per-repository launcher preference (`devcontainer up` vs `idc code`), stored in `~/.config/idc/orca.json`.
    - Automatically hides the local host duplicate in Orca's sidebar when switching into a container workspace and unhides it when switching back to host or stopping.
    - **Devcontainer: Open Workspace in Devcontainer** (`idc.openInDevcontainer`): switches directly into the paired container workspace (creating/focusing a terminal via Orca's `terminal.reveal`), or switches back to the host workspace when clicked from inside a container.
-   - **Devcontainer: Switch Launcher (devcontainer up / VS Code)** (`idc.toggleLauncher`): toggles the per-repo launcher preference between `cli` (`devcontainer up`) and `vscode` (`idc code`).
+   - **Devcontainer: Switch Launcher (devcontainer up / VS Code)** (`idc.toggleLauncher`): toggles the per-repo launcher preference between `cli` (`devcontainer up`) and `vscode` (`idc code`); when switching `CLI` → `VS Code` on an already-running container, attaches VS Code immediately without rebuilding.
    - **Devcontainer: Open Workspace in VS Code** (`idc.openInVSCode`): opens the current workspace in VS Code via `idc code`.
+   - **Devcontainer: Rebuild Devcontainer** (`idc.rebuildDevcontainer`): stops the tunnel, removes and recreates the container via `idc orca --rebuild`, and reconnects Orca + `pir`.
    - **Devcontainer: Stop Devcontainer Server** (`idc.stopDevcontainer`): unhides the local project, returns to host if needed, and runs `idc orca --stop`.
 
 ## Install

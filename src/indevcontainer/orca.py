@@ -1474,11 +1474,51 @@ def set_launcher_preference(
     return cfg_path
 
 
+def _teardown_existing_for_rebuild(
+    main_repo: Path,
+    devcontainer_path: Path,
+    *,
+    remove_container: bool,
+) -> bool:
+    """Stop any active host tunnel for *main_repo*'s container before rebuilding.
+
+    When *remove_container* is True (``launcher == 'vscode'``), also removes
+    the existing Docker container via ``docker rm -f`` so VS Code recreates it
+    from scratch.
+    """
+    lookup = find_container(str(main_repo), str(devcontainer_path))
+    if lookup.state not in ("running", "stopped") or not lookup.id:
+        return True
+    cid = lookup.id
+    if stop_tunnel_daemon(cid):
+        print(f"idc: stopped background Orca tunnel for {cid[:12]}", file=sys.stderr)
+    if remove_container:
+        print(f"idc: removing existing container {cid[:12]} for rebuild...", file=sys.stderr)
+        try:
+            proc = subprocess.run(
+                ["docker", "rm", "-f", cid],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"idc: failed to remove container {cid[:12]}: {exc}", file=sys.stderr)
+            return False
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+            print(f"idc: failed to remove container {cid[:12]}: {detail}", file=sys.stderr)
+            return False
+    return True
+
+
 def _ensure_container_up(
     path: str,
     *,
     launcher: OrcaLauncher,
     insiders: bool = False,
+    rebuild: bool = False,
+    no_cache: bool = False,
     wait_timeout: float = _DEFAULT_VSCODE_WAIT_TIMEOUT,
 ) -> bool:
     """Bring up the devcontainer for *path* using the selected *launcher*.
@@ -1499,6 +1539,14 @@ def _ensure_container_up(
     if devcontainer_path is None:
         # Let prepare_container_exec emit its standard missing-config diagnostic.
         return True
+
+    effective_rebuild = rebuild or no_cache
+    if effective_rebuild and not _teardown_existing_for_rebuild(
+        main_repo,
+        devcontainer_path,
+        remove_container=(launcher == "vscode"),
+    ):
+        return False
 
     if launcher == "vscode":
         print(f"idc: launching VS Code for {main_repo}...", file=sys.stderr)
@@ -1529,6 +1577,12 @@ def _ensure_container_up(
     # Default: launcher == "cli" (`devcontainer up`)
     cli = devcontainer_cli.find_cli()
     if cli is None:
+        if effective_rebuild:
+            print(
+                "idc: --rebuild requires the Dev Containers CLI (`devcontainer`), which is not installed",
+                file=sys.stderr,
+            )
+            return False
         print(
             "idc: devcontainer CLI not found; falling back to docker start "
             "(initializeCommand/postStartCommand hooks will not run)",
@@ -1536,11 +1590,19 @@ def _ensure_container_up(
         )
         return True
 
-    print(
-        f"idc: ensuring devcontainer is up for {main_repo} via {cli}...",
-        file=sys.stderr,
+    verb = "rebuilding" if effective_rebuild else "ensuring devcontainer is up for"
+    print(f"idc: {verb} {main_repo} via {cli}...", file=sys.stderr)
+    up_kwargs: dict[str, bool] = {}
+    if effective_rebuild:
+        up_kwargs["remove_existing"] = True
+    if no_cache:
+        up_kwargs["build_no_cache"] = True
+    container_id, error_detail = devcontainer_cli.up(
+        cli,
+        main_repo,
+        devcontainer_path,
+        **up_kwargs,
     )
-    container_id, error_detail = devcontainer_cli.up(cli, main_repo, devcontainer_path)
     if container_id is None:
         print(
             f"idc: devcontainer up failed: {error_detail}",
@@ -1575,6 +1637,8 @@ def run_orca(
     launcher: OrcaLauncher | None = None,
     set_launcher: OrcaLauncher | None = None,
     insiders: bool = False,
+    rebuild: bool = False,
+    no_cache: bool = False,
 ) -> int:
     """Install/start Orca's headless server in *path*'s devcontainer and bridge it to host."""
     if set_launcher is not None:
@@ -1591,7 +1655,13 @@ def run_orca(
         effective_launcher: OrcaLauncher = (
             launcher if launcher is not None else get_launcher_preference(path)
         )
-        if not _ensure_container_up(path, launcher=effective_launcher, insiders=insiders):
+        if not _ensure_container_up(
+            path,
+            launcher=effective_launcher,
+            insiders=insiders,
+            rebuild=rebuild,
+            no_cache=no_cache,
+        ):
             return 1
 
     ctx = prepare_container_exec(

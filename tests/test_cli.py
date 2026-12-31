@@ -340,6 +340,8 @@ class TestOrcaDispatch:
             launcher=None,
             set_launcher=None,
             insiders=False,
+            rebuild=False,
+            no_cache=False,
         )
 
     def test_orca_with_all_flags(self, monkeypatch):
@@ -362,6 +364,8 @@ class TestOrcaDispatch:
                 "--launcher",
                 "vscode",
                 "--insiders",
+                "--rebuild",
+                "--no-cache",
             ],
         )
         with (
@@ -384,6 +388,8 @@ class TestOrcaDispatch:
             launcher="vscode",
             set_launcher=None,
             insiders=True,
+            rebuild=True,
+            no_cache=True,
         )
 
     def test_orca_stop_flag(self, monkeypatch):
@@ -408,6 +414,8 @@ class TestOrcaDispatch:
             launcher=None,
             set_launcher=None,
             insiders=False,
+            rebuild=False,
+            no_cache=False,
         )
 
     def test_orca_status_flag(self, monkeypatch):
@@ -432,6 +440,8 @@ class TestOrcaDispatch:
             launcher=None,
             set_launcher=None,
             insiders=False,
+            rebuild=False,
+            no_cache=False,
         )
 
     def test_orca_set_launcher_flag(self, monkeypatch):
@@ -456,6 +466,8 @@ class TestOrcaDispatch:
             launcher=None,
             set_launcher="vscode",
             insiders=False,
+            rebuild=False,
+            no_cache=False,
         )
 
     @pytest.mark.parametrize("bad_port", ["0", "-1", "70000"])

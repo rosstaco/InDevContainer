@@ -918,12 +918,121 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const repoName = basename(resolveMainRepoRoot(hostRepoPath))
     await updateLauncherPill(hostRepoPath)
+
+    // When switching CLI -> VS Code on a running container, attach VS Code immediately
+    // without rebuilding so the user gets VS Code bridges right away.
+    const isRunning = resolution.isRemote || findActiveTunnelForRepo(hostRepoPath) !== null
+    if (next === 'vscode' && isRunning) {
+      orca.log(`Attaching VS Code to running devcontainer ${hostRepoPath} via idc code`)
+      const attach = await runIdc(['code', hostRepoPath], context.signal)
+      if (attach.exitCode !== 0) {
+        const msg = lastErrorLine(attach.stderr)
+        await orca.host.call('notifications.show', {
+          title: 'Devcontainer launcher: VS Code',
+          body: `Saved VS Code for ${repoName}, but opening VS Code failed: ${msg}`
+        })
+        void refreshStatusBar()
+        return `Launcher for ${repoName} set to vscode (attach failed: ${msg}).`
+      }
+      await orca.host.call('notifications.show', {
+        title: 'Devcontainer launcher: VS Code',
+        body: `Saved VS Code for ${repoName} and attached to the running container.`
+      })
+      void refreshStatusBar()
+      return `Launcher for ${repoName} set to vscode and attached VS Code.`
+    }
+
     await orca.host.call('notifications.show', {
       title: `Devcontainer launcher: ${launcherLabel(next)}`,
       body: `Saved ${launcherDescription(next)} as the launcher for ${repoName}.`
     })
     void refreshStatusBar()
     return `Launcher for ${repoName} set to ${next}.`
+  })
+
+  orca.commands.register('idc.rebuildDevcontainer', async (_args, context) => {
+    if (busy) {
+      return 'Devcontainer operation already in progress.'
+    }
+
+    const resolution = await resolveFocus(context.signal)
+    const hostRepoPath = resolveHostRepoPath(resolution)
+    if (!hostRepoPath) {
+      await orca.host.call('notifications.show', {
+        title: 'Devcontainer',
+        body: 'Could not determine host repository path for this workspace.'
+      })
+      return 'Host repository path not found.'
+    }
+
+    if (!resolution.isRemote && !hasDevcontainerConfig(hostRepoPath)) {
+      await orca.host.call('notifications.show', {
+        title: 'No devcontainer found',
+        body: 'No devcontainer.json found for this workspace.'
+      })
+      return 'No devcontainer.json found.'
+    }
+
+    const localWs = resolution.isRemote
+      ? findLocalWorkspaceForRemote(
+          resolution.workspaces,
+          resolution.remoteTunnel,
+          resolution.focused,
+          resolution.ctx
+        )
+      : (resolution.focused ?? undefined)
+
+    busy = true
+    try {
+      const launcher = getLauncherPreference(hostRepoPath)
+      const repoName = basename(resolveMainRepoRoot(hostRepoPath))
+      await orca.host.call('statusBar.update', {
+        id: STATUS_ITEM_ID,
+        text: 'Rebuilding Devcontainer...',
+        icon: 'package',
+        tone: 'warning',
+        tooltip: `Rebuilding ${repoName} via ${launcherDescription(launcher)}`,
+        visible: true
+      })
+
+      orca.log(`Rebuilding devcontainer ${hostRepoPath} via idc orca --rebuild --launcher ${launcher}`)
+      const result = await runIdc(
+        ['orca', '--rebuild', '--launcher', launcher, hostRepoPath],
+        context.signal
+      )
+      if (result.exitCode !== 0) {
+        const msg = lastErrorLine(result.stderr)
+        orca.log(`idc orca --rebuild failed (${result.exitCode}): ${result.stderr}`)
+        await orca.host.call('notifications.show', {
+          title: 'Failed to rebuild devcontainer',
+          body: msg
+        })
+        return `Failed: ${msg}`
+      }
+
+      const tunnel = findActiveTunnelForRepo(hostRepoPath)
+      const envName = tunnel?.env_name || repoName
+      if (tunnel?.env_name && tunnel.project_root) {
+        const revealed = await revealPairedDevcontainerWorkspace(
+          tunnel.env_name,
+          tunnel.project_root,
+          (msg) => orca.log(msg),
+          context.signal
+        )
+        if (revealed && localWs) {
+          await setLocalProjectHidden(localWs, true)
+        }
+      }
+
+      await orca.host.call('notifications.show', {
+        title: 'Devcontainer rebuilt',
+        body: `Respawned '${envName}' and reconnected Orca + pir fleet.`
+      })
+      return `Rebuilt devcontainer ${envName}.`
+    } finally {
+      busy = false
+      await refreshStatusBar()
+    }
   })
 
   orca.commands.register('idc.openInVSCode', async (_args, context) => {

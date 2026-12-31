@@ -738,4 +738,91 @@ describe('idc-devcontainer worker', () => {
       assert.equal(worker.refusals.length, 0)
     })
   )
+
+  test(
+    'attaches VS Code immediately when toggling CLI to VS Code on a running container and supports rebuild',
+    withTempDir(async (dir) => {
+      const repo = join(dir, '3D_Printing')
+      mkdirSync(join(repo, '.devcontainer'), { recursive: true })
+      writeFileSync(join(repo, '.devcontainer', 'devcontainer.json'), '{}')
+
+      const stateDir = join(process.env.XDG_CACHE_HOME!, 'idc', 'orca')
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(
+        join(stateDir, 'running.json'),
+        JSON.stringify({
+          pid: process.pid,
+          host_port: 38183,
+          container_port: 38183,
+          project_root: '/workspaces/3D_Printing',
+          repo_path: repo,
+          env_name: '3D_Printing'
+        })
+      )
+
+      const argsLog = join(dir, 'idc-args.log')
+      const fakeIdc = join(dir, 'fake-idc.sh')
+      writeFileSync(fakeIdc, `#!/bin/sh\necho "$@" >> "${argsLog}"\nexit 0\n`)
+      chmodSync(fakeIdc, 0o755)
+      process.env.IDC_BIN = fakeIdc
+
+      const fakeOrca = join(dir, 'fake-orca.sh')
+      writeFileSync(
+        fakeOrca,
+        [
+          '#!/bin/sh',
+          'case "$*" in',
+          '  *"repo list"*) echo \'{"ok":true,"result":{"repos":[{"id":"r1","path":"/workspaces/3D_Printing","kind":"git"}]}}\' ;;',
+          '  *"terminal list"*) echo \'{"ok":true,"result":{"terminals":[{"handle":"term_1"}]}}\' ;;',
+          '  *"terminal focus"*) echo \'{"ok":true,"result":{"focus":{"handle":"term_1","navigated":true}}}\' ;;',
+          '  *) echo \'{"ok":false}\'; exit 1 ;;',
+          'esac',
+          ''
+        ].join('\n')
+      )
+      chmodSync(fakeOrca, 0o755)
+      process.env.ORCA_BIN = fakeOrca
+
+      const host = mockHost({
+        results: {
+          'workspace.readContext': {
+            workspaceId: 'ws-local',
+            branch: 'main',
+            displayName: 'main',
+            terminals: []
+          },
+          'workspace.list': {
+            workspaces: [
+              {
+                id: 'ws-local',
+                kind: 'worktree',
+                name: 'main',
+                project: '3D_Printing',
+                projectId: 'proj-3d',
+                path: repo,
+                branch: 'main',
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          }
+        }
+      })
+
+      const worker = await mountWorker(workerModule, { host })
+      await flushAsync()
+
+      // Toggle CLI -> VS Code on running container attaches VS Code immediately
+      const toggleRes = await worker.command('idc.toggleLauncher')
+      assert.match(String(toggleRes), /attached VS Code/)
+
+      // Rebuild runs idc orca --rebuild --launcher vscode <repo> and reveals workspace
+      const rebuildRes = await worker.command('idc.rebuildDevcontainer')
+      assert.match(String(rebuildRes), /Rebuilt devcontainer 3D_Printing/)
+
+      const recorded = readFileSync(argsLog, 'utf8').trim().split('\n')
+      assert.deepEqual(recorded, [`code ${repo}`, `orca --rebuild --launcher vscode ${repo}`])
+      assert.equal(worker.refusals.length, 0)
+    })
+  )
 })

@@ -290,6 +290,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="use VS Code Insiders when launching with --launcher vscode",
     )
     p_orca.add_argument(
+        "--rebuild",
+        action="store_true",
+        dest="orca_rebuild",
+        help="remove and recreate the devcontainer from scratch before starting Orca",
+    )
+    p_orca.add_argument(
+        "--no-cache",
+        action="store_true",
+        dest="orca_no_cache",
+        help="rebuild the devcontainer image without Docker layer cache (implies --rebuild)",
+    )
+    p_orca.add_argument(
         "--status",
         action="store_true",
         dest="orca_status",
@@ -505,6 +517,8 @@ def main() -> None:
                 launcher=args.orca_launcher,
                 set_launcher=args.orca_set_launcher,
                 insiders=args.orca_insiders,
+                rebuild=args.orca_rebuild,
+                no_cache=args.orca_no_cache,
             )
         )
 

@@ -558,6 +558,42 @@ class TestLauncherPreferenceAndStartup:
         assert ok is True
         m_code.assert_called_once_with(str(tmp_path.resolve()), insiders=False)
 
+    def test_ensure_container_up_rebuild_stops_tunnel_and_passes_remove_existing(self, tmp_path):
+        from indevcontainer.shell import ContainerLookup
+
+        (tmp_path / ".devcontainer").mkdir()
+        cfg = tmp_path / ".devcontainer" / "devcontainer.json"
+        cfg.write_text("{}", encoding="utf-8")
+
+        fake_cli = tmp_path / "devcontainer"
+        with (
+            patch(
+                "indevcontainer.orca.find_container",
+                return_value=ContainerLookup(state="running", id="oldcid123456"),
+            ),
+            patch("indevcontainer.orca.stop_tunnel_daemon", return_value=True) as m_stop_tun,
+            patch("indevcontainer.orca.devcontainer_cli.find_cli", return_value=fake_cli),
+            patch(
+                "indevcontainer.orca.devcontainer_cli.up",
+                return_value=("newcid654321", ""),
+            ) as m_up,
+        ):
+            ok = orca._ensure_container_up(
+                str(tmp_path),
+                launcher="cli",
+                rebuild=True,
+                no_cache=True,
+            )
+        assert ok is True
+        m_stop_tun.assert_called_once_with("oldcid123456")
+        m_up.assert_called_once_with(
+            fake_cli,
+            tmp_path.resolve(),
+            cfg.resolve(),
+            remove_existing=True,
+            build_no_cache=True,
+        )
+
 
 class TestTunnelDaemonLifecycle:
     def test_start_and_stop_real_detached_daemon(self, tmp_path):
