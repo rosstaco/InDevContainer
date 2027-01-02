@@ -1,0 +1,93 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "idc-devcontainer",
+  "name": "Devcontainer (idc)",
+  "version": "0.1.0",
+  "description": "Open and manage VS Code devcontainers directly from Orca workspaces using idc orca.",
+  "author": {
+    "name": "rosstaco"
+  },
+  "repository": "https://github.com/rosstaco/InDevContainer",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "src/main.ts",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "workspace.changed" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "devcontainer",
+        "text": "Devcontainer",
+        "icon": "package",
+        "tone": "neutral",
+        "alignment": "left",
+        "command": "idc.openInDevcontainer",
+        "tooltip": "Open this workspace in its devcontainer via idc orca"
+      },
+      {
+        "id": "devcontainer-launcher",
+        "text": "CLI",
+        "icon": "terminal",
+        "tone": "neutral",
+        "alignment": "left",
+        "command": "idc.toggleLauncher",
+        "tooltip": "Toggle devcontainer launcher for this workspace (devcontainer up / VS Code)"
+      },
+      {
+        "id": "devcontainer-version",
+        "text": "v0.0.0",
+        "icon": "download",
+        "tone": "neutral",
+        "alignment": "left",
+        "command": "idc.upgradeServer",
+        "tooltip": "In-container Orca server version — click to update"
+      }
+    ],
+    "commands": [
+      {
+        "id": "idc.openInDevcontainer",
+        "title": "Devcontainer: Open Workspace in Devcontainer",
+        "when": "workspace"
+      },
+      {
+        "id": "idc.toggleLauncher",
+        "title": "Devcontainer: Switch Launcher (devcontainer up / VS Code)",
+        "when": "workspace"
+      },
+      {
+        "id": "idc.upgradeServer",
+        "title": "Devcontainer: Update Orca Server",
+        "when": "workspace"
+      },
+      {
+        "id": "idc.openInVSCode",
+        "title": "Devcontainer: Open Workspace in VS Code",
+        "when": "workspace"
+      },
+      {
+        "id": "idc.rebuildDevcontainer",
+        "title": "Devcontainer: Rebuild Devcontainer",
+        "when": "workspace"
+      },
+      {
+        "id": "idc.stopDevcontainer",
+        "title": "Devcontainer: Stop Devcontainer Server",
+        "when": "workspace"
+      }
+    ],
+    "vmRecipes": [
+      { "path": "recipes/devcontainer.json" }
+    ]
+  }
+}

@@ -41,6 +41,21 @@ The CLI is subcommand-only — no top-level positional. Subcommands:
   forward to `copilot` without requiring a `--` separator. The first arg is
   treated as the project path only if it looks like a path or names an
   existing directory; `--` is honored as an optional explicit separator.
+* `idc orca [<path>] [--launcher cli|vscode] [--set-launcher cli|vscode] [-i] [--foreground] [--recipe-json] [--status] [--stop] [--port PORT] [--name NAME] [--no-pair] [--orca-version VER] [--upgrade]` —
+  `indevcontainer.orca.run_orca`. Brings the container up via `devcontainer up`
+  (`cli`, default) or VS Code (`vscode`, per-repo pref in
+  `~/.config/idc/orca.json`), installs Orca's official Linux headless server
+  into `$HOME/.local/share/orca-server` inside the devcontainer, starts or
+  reattaches to `orca-ide serve`, runs a detached host TCP tunnel over
+  `docker exec -i` (state in `~/.cache/idc/orca/`), registers the workspace repo,
+  pairs with host Orca via `orca environment add` (or emits recipe JSON with
+  `--recipe-json`), and auto-provisions the `pir` fleet CLI & skill. Paired
+  with the Orca plugin under `orca-plugin/`.
+* `idc fleet [status|start|stop|sync|list] [<path>] [--port PORT] [--allow-local]` —
+  `indevcontainer.fleet.run_fleet`. Manages the loopback-only (`127.0.0.1`,
+  bearer-token authenticated) host relay that lets agents in separate paired
+  devcontainers message each other via `/usr/local/bin/pir` and the packaged
+  `src/indevcontainer/skills/pir-fleet/SKILL.md` skill without exposing the host.
 * `idc <command> [args...]` (or `idc -- <command> [args...]`) —
   `indevcontainer.exec_cmd.run_exec`. Any non-reserved first token runs
   directly inside the current directory's devcontainer via `docker exec`

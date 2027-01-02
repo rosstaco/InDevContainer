@@ -1,6 +1,6 @@
 """``idc`` CLI entrypoint.
 
-Six built-in subcommands, plus generic container command passthrough:
+Seven built-in subcommands, plus generic container command passthrough:
 
 * ``idc code [-i] <path>`` — open *path* in VS Code via its devcontainer.
 * ``idc init [<path>] [--kit KIT ...] [--no-kits] [--force] [--no-open]`` —
@@ -9,6 +9,8 @@ Six built-in subcommands, plus generic container command passthrough:
   the running devcontainer.
 * ``idc copilot [<path>] [copilot args...]`` — exec the GitHub Copilot
   CLI inside the running devcontainer.
+* ``idc orca [<path>] [--port PORT] [--name NAME] [--no-pair] [--upgrade] [--stop]`` —
+  run an Orca headless server inside the devcontainer and bridge it to the host.
 * ``idc doctor [<path>]`` — diagnose the local environment.
 * ``idc update [--check]`` — upgrade idc via ``uv tool``.
 * ``idc <command> [args...]`` — any non-reserved command runs directly
@@ -31,16 +33,18 @@ from indevcontainer.doctor import run_doctor
 from indevcontainer.init import KIT_CHOICES
 from indevcontainer.update import run_update, run_update_check
 
-RESERVED_COMMANDS = frozenset({"code", "init", "shell", "copilot", "doctor", "update"})
+RESERVED_COMMANDS = frozenset(
+    {"code", "init", "shell", "copilot", "orca", "fleet", "doctor", "update"}
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="idc",
         description=(
-            "Run code, shells, Copilot CLI, or any command in a VS Code devcontainer.\n"
+            "Run code, shells, Copilot CLI, Orca, or any command in a VS Code devcontainer.\n"
             "\n"
-            "Built-in subcommands: code, init, shell, copilot, doctor, update.\n"
+            "Built-in subcommands: code, init, shell, copilot, orca, doctor, update.\n"
             "Any other command runs directly inside the current directory's devcontainer\n"
             "(e.g. `idc claude`, `idc uv run pytest`, `idc -- update`).\n"
             "To open a folder literally named like a subcommand, run `idc code ./<name>`."
@@ -196,6 +200,158 @@ def _build_parser() -> argparse.ArgumentParser:
         help="arguments forwarded verbatim to `copilot` inside the container",
     )
 
+    p_orca = subparsers.add_parser(
+        "orca",
+        help="run an Orca headless server inside the devcontainer and pair it with host Orca",
+        description=(
+            "Install and run Orca's headless server (`orca-ide serve`) inside the "
+            "project's devcontainer, forward its port to host 127.0.0.1 over "
+            "`docker exec`, register the workspace repo, and pair it with the "
+            "host Orca app via `orca environment add`."
+        ),
+    )
+    p_orca.add_argument(
+        "orca_path",
+        nargs="?",
+        default=".",
+        metavar="path",
+        help="project folder (default: current directory)",
+    )
+    p_orca.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        dest="orca_port",
+        metavar="PORT",
+        help="local TCP port to bind on 127.0.0.1 (default: deterministic per project)",
+    )
+    p_orca.add_argument(
+        "--name",
+        default=None,
+        dest="orca_name",
+        metavar="NAME",
+        help="environment name in host Orca (default: repository directory name)",
+    )
+    p_orca.add_argument(
+        "--no-pair",
+        action="store_true",
+        dest="orca_no_pair",
+        help="skip running `orca environment add` and print the pairing link instead",
+    )
+    p_orca.add_argument(
+        "--orca-version",
+        default=None,
+        dest="orca_version",
+        metavar="VERSION",
+        help="pin a specific stablyai/orca release version to install in the container",
+    )
+    p_orca.add_argument(
+        "--upgrade",
+        action="store_true",
+        dest="orca_upgrade",
+        help="re-download and replace the in-container Orca headless server",
+    )
+    p_orca.add_argument(
+        "-f",
+        "--foreground",
+        action="store_true",
+        dest="orca_foreground",
+        help="keep the host TCP tunnel in the foreground instead of running detached",
+    )
+    p_orca.add_argument(
+        "--recipe-json",
+        action="store_true",
+        dest="orca_recipe_json",
+        help="emit Orca environment recipe JSON on stdout and exit (implies detached, --no-pair)",
+    )
+    p_orca.add_argument(
+        "--launcher",
+        choices=("cli", "vscode"),
+        default=None,
+        dest="orca_launcher",
+        help=(
+            "how to bring up the devcontainer: 'cli' runs `devcontainer up` "
+            "(default, runs initializeCommand/postStartCommand), 'vscode' opens "
+            "via VS Code (`idc code`). Overrides the saved per-repo preference."
+        ),
+    )
+    p_orca.add_argument(
+        "--set-launcher",
+        choices=("cli", "vscode"),
+        default=None,
+        dest="orca_set_launcher",
+        help="save the default launcher ('cli' or 'vscode') for this repository and exit",
+    )
+    p_orca.add_argument(
+        "-i",
+        "--insiders",
+        action="store_true",
+        dest="orca_insiders",
+        help="use VS Code Insiders when launching with --launcher vscode",
+    )
+    p_orca.add_argument(
+        "--rebuild",
+        action="store_true",
+        dest="orca_rebuild",
+        help="remove and recreate the devcontainer from scratch before starting Orca",
+    )
+    p_orca.add_argument(
+        "--no-cache",
+        action="store_true",
+        dest="orca_no_cache",
+        help="rebuild the devcontainer image without Docker layer cache (implies --rebuild)",
+    )
+    p_orca.add_argument(
+        "--status",
+        action="store_true",
+        dest="orca_status",
+        help="show whether the host tunnel and in-container Orca server are running",
+    )
+    p_orca.add_argument(
+        "--stop",
+        action="store_true",
+        dest="orca_stop",
+        help="stop both the background host tunnel and the in-container Orca server",
+    )
+
+    p_fleet = subparsers.add_parser(
+        "fleet",
+        help="manage the sandbox-safe cross-devcontainer agent messaging relay (`pir`)",
+        description=(
+            "Start, stop, inspect, or sync the host-side `pir` fleet relay daemon "
+            "that lets agents in separate devcontainers message each other safely "
+            "via Orca without exposing the host machine."
+        ),
+    )
+    p_fleet.add_argument(
+        "fleet_action",
+        nargs="?",
+        default="status",
+        choices=("status", "start", "stop", "sync", "list"),
+        help="fleet relay action (default: status)",
+    )
+    p_fleet.add_argument(
+        "fleet_path",
+        nargs="?",
+        default=None,
+        metavar="path",
+        help="optional repo path for `sync` (default: all running `idc orca` containers)",
+    )
+    p_fleet.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        dest="fleet_port",
+        metavar="PORT",
+        help="loopback TCP port for the host relay daemon (default: 47461)",
+    )
+    p_fleet.add_argument(
+        "--allow-local",
+        action="store_true",
+        dest="fleet_allow_local",
+        help="also allow containers to message chat agents on the host `local` Orca runtime",
+    )
+
     p_doctor = subparsers.add_parser(
         "doctor",
         help="diagnose the local environment for idc",
@@ -338,6 +494,45 @@ def main() -> None:
                 args.shell_path,
                 insiders=args.insiders,
                 shell_override=shell_override,
+            )
+        )
+
+    if args.command == "orca":
+        if args.orca_port is not None and not (1 <= args.orca_port <= 65535):
+            parser.error("--port must be between 1 and 65535")
+        from indevcontainer.orca import run_orca
+
+        sys.exit(
+            run_orca(
+                args.orca_path,
+                port=args.orca_port,
+                name=args.orca_name,
+                no_pair=args.orca_no_pair,
+                orca_version=args.orca_version,
+                upgrade=args.orca_upgrade,
+                stop=args.orca_stop,
+                foreground=args.orca_foreground,
+                recipe_json=args.orca_recipe_json,
+                status=args.orca_status,
+                launcher=args.orca_launcher,
+                set_launcher=args.orca_set_launcher,
+                insiders=args.orca_insiders,
+                rebuild=args.orca_rebuild,
+                no_cache=args.orca_no_cache,
+            )
+        )
+
+    if args.command == "fleet":
+        if args.fleet_port is not None and not (1 <= args.fleet_port <= 65535):
+            parser.error("--port must be between 1 and 65535")
+        from indevcontainer.fleet import run_fleet
+
+        sys.exit(
+            run_fleet(
+                args.fleet_action,
+                path=args.fleet_path,
+                port=args.fleet_port,
+                allow_local=args.fleet_allow_local,
             )
         )
 

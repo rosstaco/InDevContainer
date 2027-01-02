@@ -159,6 +159,8 @@ def up(
     workspace_folder: Path,
     config_path: Path,
     *,
+    remove_existing: bool = False,
+    build_no_cache: bool = False,
     console: Console | None = None,
 ) -> tuple[str | None, str]:
     """Build & start a devcontainer with ``devcontainer up``.
@@ -184,6 +186,10 @@ def up(
         "--config",
         str(config_path),
     ]
+    if remove_existing:
+        argv.append("--remove-existing-container")
+    if build_no_cache:
+        argv.append("--build-no-cache")
 
     result = _progress.run_streaming(
         argv,
