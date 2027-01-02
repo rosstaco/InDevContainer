@@ -43,6 +43,15 @@
         "alignment": "left",
         "command": "idc.toggleLauncher",
         "tooltip": "Toggle devcontainer launcher for this workspace (devcontainer up / VS Code)"
+      },
+      {
+        "id": "devcontainer-version",
+        "text": "v0.0.0",
+        "icon": "download",
+        "tone": "neutral",
+        "alignment": "left",
+        "command": "idc.upgradeServer",
+        "tooltip": "In-container Orca server version — click to update"
       }
     ],
     "commands": [
@@ -54,6 +63,11 @@
       {
         "id": "idc.toggleLauncher",
         "title": "Devcontainer: Switch Launcher (devcontainer up / VS Code)",
+        "when": "workspace"
+      },
+      {
+        "id": "idc.upgradeServer",
+        "title": "Devcontainer: Update Orca Server",
         "when": "workspace"
       },
       {

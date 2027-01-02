@@ -953,6 +953,7 @@ def start_tunnel_daemon(
     container_port: int | None,
     project_root: str,
     env_name: str,
+    server_version: str | None = None,
     state_dir: Path | None = None,
 ) -> dict | None:
     """Spawn a detached background ``OrcaTcpTunnel`` process and wait until it is listening.
@@ -991,6 +992,8 @@ def start_tunnel_daemon(
         argv.extend(["--preferred-port", str(preferred_port)])
     if container_port is not None:
         argv.extend(["--container-port", str(container_port)])
+    if server_version:
+        argv.extend(["--server-version", server_version])
 
     # Redirect stdin/stdout to DEVNULL and stderr to a log file so the detached
     # daemon never holds parent stdout/stderr pipes open (critical for --recipe-json).
@@ -1052,6 +1055,7 @@ def _run_tunnel_daemon_entry(argv: list[str]) -> int:
     parser.add_argument("--host-port", type=int, default=None)
     parser.add_argument("--preferred-port", type=int, default=None)
     parser.add_argument("--container-port", type=int, default=None)
+    parser.add_argument("--server-version", default=None)
     args = parser.parse_args(argv)
 
     try:
@@ -1078,7 +1082,7 @@ def _run_tunnel_daemon_entry(argv: list[str]) -> int:
     )
 
     state_path = Path(args.state_file)
-    state_payload = {
+    state_payload: dict[str, object] = {
         "pid": os.getpid(),
         "ready": True,
         "container_id": args.container_id,
@@ -1088,6 +1092,8 @@ def _run_tunnel_daemon_entry(argv: list[str]) -> int:
         "repo_path": args.repo_path,
         "env_name": args.env_name,
     }
+    if args.server_version:
+        state_payload["server_version"] = args.server_version
 
     shutdown = threading.Event()
     handled_sigs = [
@@ -1105,7 +1111,9 @@ def _run_tunnel_daemon_entry(argv: list[str]) -> int:
     try:
         with OrcaTcpTunnel(sock, ctx, actual_container_port):
             tmp_path = state_path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(state_payload), encoding="utf-8")
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(state_payload))
             tmp_path.replace(state_path)
             while not shutdown.is_set():
                 shutdown.wait(timeout=0.5)
@@ -1216,6 +1224,7 @@ def _acquire_detached_session(
     port: int | None,
     project_root: str,
     env_name: str,
+    server_version: str | None = None,
 ) -> tuple[OrcaServerSession, int, int] | None:
     """Ensure both in-container ``orca-ide serve`` and a detached host tunnel are running.
 
@@ -1261,6 +1270,7 @@ def _acquire_detached_session(
             container_port=container_port,
             project_root=project_root,
             env_name=env_name,
+            server_version=server_version,
         )
         if state is None:
             return None
@@ -1288,6 +1298,7 @@ def _acquire_detached_session(
         container_port=None,
         project_root=project_root,
         env_name=env_name,
+        server_version=server_version,
     )
     if state is None:
         return None
@@ -1315,6 +1326,7 @@ def _acquire_detached_session(
                 container_port=container_port,
                 project_root=project_root,
                 env_name=env_name,
+                server_version=server_version,
             )
             if state is None:
                 return None
@@ -1341,6 +1353,7 @@ def _acquire_detached_session(
             container_port=None,
             project_root=project_root,
             env_name=env_name,
+            server_version=server_version,
         )
         if state is None:
             return None
@@ -1622,6 +1635,17 @@ def _maybe_provision_fleet(ctx: ContainerExec, env_name: str) -> None:
         pass
 
 
+def _is_repo_container_running(path: str) -> bool:
+    """Return True if *path*'s devcontainer is already running."""
+    target = Path(path).resolve()
+    worktree = resolve_worktree(target)
+    main_repo = worktree[0] if worktree is not None else target
+    devcontainer_path = find_devcontainer(main_repo)
+    if devcontainer_path is None:
+        return False
+    return find_container(str(main_repo), str(devcontainer_path)).state == "running"
+
+
 def run_orca(
     path: str = ".",
     *,
@@ -1651,7 +1675,10 @@ def run_orca(
         return 0
 
     starting = not (stop or status)
-    if starting:
+    skip_up_for_running_upgrade = (
+        upgrade and not rebuild and not no_cache and _is_repo_container_running(path)
+    )
+    if starting and not skip_up_for_running_upgrade:
         effective_launcher: OrcaLauncher = (
             launcher if launcher is not None else get_launcher_preference(path)
         )
@@ -1683,6 +1710,7 @@ def run_orca(
 
     host_orca = find_host_orca_cli()
     host_ver = get_host_orca_version(host_orca) if host_orca else None
+    previous_ver = get_container_orca_version(ctx)
 
     installed = ensure_orca_server_installed(
         ctx,
@@ -1692,6 +1720,12 @@ def run_orca(
     )
     if installed is None:
         return 1
+
+    # Restart any running container server & host tunnel when the binary was upgraded
+    # so the live daemon runs the newly installed version.
+    if upgrade or (previous_ver is not None and previous_ver != installed):
+        stop_tunnel_daemon(ctx.container_id)
+        stop_orca_server(ctx)
 
     project_root = ctx.workdir or ctx.workspace_folder
     env_name = name or ctx.main_repo.name
@@ -1705,6 +1739,7 @@ def run_orca(
             port=port,
             project_root=project_root,
             env_name=env_name,
+            server_version=installed,
         )
         if acquired_detached is None:
             return 1

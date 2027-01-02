@@ -44,8 +44,15 @@ function statusUpdatesFor(
   ).filter((u) => u.id === id)
 }
 
-function flushAsync(): Promise<void> {
-  return new Promise((r) => setTimeout(r, 30))
+function flushAsync(ms = 30): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+async function waitForCondition(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check() && Date.now() < deadline) {
+    await flushAsync(20)
+  }
 }
 
 describe('idc-devcontainer worker', () => {
@@ -124,11 +131,7 @@ describe('idc-devcontainer worker', () => {
       const worker = await mountWorker(workerModule, { host })
       await flushAsync()
 
-      let updates = host.callsOf('statusBar.update') as {
-        text?: string
-        tone?: string
-        visible?: boolean
-      }[]
+      let updates = statusUpdatesFor(host, 'devcontainer')
       assert.equal(updates.at(-1)?.visible, true)
       assert.equal(updates.at(-1)?.text, 'Devcontainer')
       assert.equal(updates.at(-1)?.tone, 'neutral')
@@ -151,13 +154,11 @@ describe('idc-devcontainer worker', () => {
       await worker.emit('workspace.changed', {
         context: { workspaceId: 'ws-local', branch: 'main', displayName: 'main', terminals: [] }
       })
-      await flushAsync()
+      await waitForCondition(
+        () => statusUpdatesFor(host, 'devcontainer').at(-1)?.text === 'Devcontainer (Running)'
+      )
 
-      updates = host.callsOf('statusBar.update') as {
-        text?: string
-        tone?: string
-        visible?: boolean
-      }[]
+      updates = statusUpdatesFor(host, 'devcontainer')
       assert.equal(updates.at(-1)?.text, 'Devcontainer (Running)')
       assert.equal(updates.at(-1)?.tone, 'success')
       assert.equal(worker.refusals.length, 0)
@@ -309,7 +310,7 @@ describe('idc-devcontainer worker', () => {
       const worker = await mountWorker(workerModule, { host })
       await flushAsync()
 
-      const updates = host.callsOf('statusBar.update') as { visible?: boolean; text?: string }[]
+      const updates = statusUpdatesFor(host, 'devcontainer')
       assert.equal(updates.at(-1)?.visible, true)
       assert.equal(updates.at(-1)?.text, 'Devcontainer')
       assert.equal(worker.refusals.length, 0)
@@ -822,6 +823,123 @@ describe('idc-devcontainer worker', () => {
 
       const recorded = readFileSync(argsLog, 'utf8').trim().split('\n')
       assert.deepEqual(recorded, [`code ${repo}`, `orca --rebuild --launcher vscode ${repo}`])
+      assert.equal(worker.refusals.length, 0)
+    })
+  )
+
+  test(
+    'shows outdated Orca server version pill and upgrades via idc orca --upgrade on click',
+    withTempDir(async (dir) => {
+      const repo = join(dir, '3D_Printing')
+      mkdirSync(join(repo, '.devcontainer'), { recursive: true })
+      writeFileSync(join(repo, '.devcontainer', 'devcontainer.json'), '{}')
+
+      const stateDir = join(process.env.XDG_CACHE_HOME!, 'idc', 'orca')
+      mkdirSync(stateDir, { recursive: true })
+      const stateFile = join(stateDir, 'running.json')
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          pid: process.pid,
+          host_port: 38183,
+          container_port: 38183,
+          project_root: '/workspaces/3D_Printing',
+          repo_path: repo,
+          env_name: '3D_Printing',
+          server_version: '1.4.327'
+        })
+      )
+
+      const verMarker = join(dir, 'container-ver.txt')
+      writeFileSync(verMarker, '1.4.327', 'utf8')
+
+      const argsLog = join(dir, 'idc-args.log')
+      const fakeIdc = join(dir, 'fake-idc.sh')
+      writeFileSync(
+        fakeIdc,
+        [
+          '#!/bin/sh',
+          `echo "$@" >> "${argsLog}"`,
+          `printf '1.4.329' > "${verMarker}"`,
+          'exit 0',
+          ''
+        ].join('\n')
+      )
+      chmodSync(fakeIdc, 0o755)
+      process.env.IDC_BIN = fakeIdc
+
+      const fakeOrca = join(dir, 'fake-orca.sh')
+      writeFileSync(
+        fakeOrca,
+        [
+          '#!/bin/sh',
+          'case "$*" in',
+          '  "--version") echo "1.4.329" ;;',
+          `  *"status --json"*) v=$(cat "${verMarker}"); echo "{\\"ok\\":true,\\"result\\":{\\"runtime\\":{\\"appVersion\\":\\"$v\\"}}}" ;;`,
+          '  *"environment list"*) echo \'{"ok":true,"result":{"environments":[{"id":"env-3d","name":"3D_Printing"}]}}\' ;;',
+          '  *"repo list"*) echo \'{"ok":true,"result":{"repos":[{"id":"r1","path":"/workspaces/3D_Printing","kind":"git"}]}}\' ;;',
+          '  *"terminal list"*) echo \'{"ok":true,"result":{"terminals":[{"handle":"term_1"}]}}\' ;;',
+          '  *"terminal focus"*) echo \'{"ok":true,"result":{"focus":{"handle":"term_1","navigated":true}}}\' ;;',
+          '  *) echo \'{"ok":false}\'; exit 1 ;;',
+          'esac',
+          ''
+        ].join('\n')
+      )
+      chmodSync(fakeOrca, 0o755)
+      process.env.ORCA_BIN = fakeOrca
+
+      const host = mockHost({
+        results: {
+          'workspace.readContext': {
+            workspaceId: 'identity:wt2:runtime%3Aenv-3d:inst-1',
+            branch: 'main',
+            displayName: 'main',
+            terminals: []
+          },
+          'workspace.list': {
+            workspaces: [
+              {
+                id: 'ws-local',
+                kind: 'worktree',
+                name: 'main',
+                project: '3D_Printing',
+                path: repo,
+                branch: 'main',
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          }
+        }
+      })
+
+      const worker = await mountWorker(workerModule, { host })
+      await waitForCondition(() => statusUpdatesFor(host, 'devcontainer-version').length > 0)
+
+      // Initial state: warning pill showing container -> host version drift
+      let verUpdates = statusUpdatesFor(host, 'devcontainer-version')
+      assert.equal(verUpdates.at(-1)?.visible, true)
+      assert.equal(verUpdates.at(-1)?.text, 'v1.4.327 → 1.4.329')
+      assert.equal(verUpdates.at(-1)?.tone, 'warning')
+      assert.equal(verUpdates.at(-1)?.icon, 'download')
+
+      // Click version pill -> runs `idc orca --upgrade <repo>` and updates pill to current
+      const upgradeRes = await worker.command('idc.upgradeServer')
+      assert.match(String(upgradeRes), /Updated Orca server for 3D_Printing to v1\.4\.329/)
+      assert.equal(readFileSync(argsLog, 'utf8').trim(), `orca --upgrade ${repo}`)
+
+      await waitForCondition(
+        () => statusUpdatesFor(host, 'devcontainer-version').at(-1)?.text === 'v1.4.329'
+      )
+      verUpdates = statusUpdatesFor(host, 'devcontainer-version')
+      assert.equal(verUpdates.at(-1)?.text, 'v1.4.329')
+      assert.equal(verUpdates.at(-1)?.tone, 'neutral')
+      assert.equal(verUpdates.at(-1)?.icon, 'check')
+
+      // Clicking again while up to date is a no-op notification
+      const secondRes = await worker.command('idc.upgradeServer')
+      assert.match(String(secondRes), /already up to date/)
+      assert.equal(readFileSync(argsLog, 'utf8').trim().split('\n').length, 1)
       assert.equal(worker.refusals.length, 0)
     })
   )

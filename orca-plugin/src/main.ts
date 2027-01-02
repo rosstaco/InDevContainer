@@ -49,6 +49,7 @@ type TunnelState = {
   project_root?: string
   repo_path?: string
   env_name?: string
+  server_version?: string
 }
 
 type FocusResolution = {
@@ -63,6 +64,16 @@ type OrcaLauncher = 'cli' | 'vscode'
 
 const STATUS_ITEM_ID = 'devcontainer'
 const LAUNCHER_ITEM_ID = 'devcontainer-launcher'
+const VERSION_ITEM_ID = 'devcontainer-version'
+const VERSION_RE = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/
+
+let hostVersionCache: { fetchedAt: number; version: string | null } | null = null
+const containerVersionCache = new Map<string, { fetchedAt: number; version: string | null }>()
+
+function parseVersionText(raw: string): string | null {
+  const match = raw.trim().match(VERSION_RE)
+  return match ? match[1] : null
+}
 
 function buildExecEnv(): NodeJS.ProcessEnv {
   const home = homedir()
@@ -220,6 +231,48 @@ function runOrcaCli(
   signal?: AbortSignal
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return runExec(resolveOrcaBin(), args, 15_000, signal)
+}
+
+async function getHostOrcaVersion(
+  options?: { force?: boolean; signal?: AbortSignal }
+): Promise<string | null> {
+  const now = Date.now()
+  if (!options?.force && hostVersionCache && now - hostVersionCache.fetchedAt < 60_000) {
+    return hostVersionCache.version
+  }
+  const res = await runOrcaCli(['--version'], options?.signal)
+  const version =
+    res.exitCode === 0 ? parseVersionText(res.stdout) || parseVersionText(res.stderr) : null
+  hostVersionCache = { fetchedAt: now, version }
+  return version
+}
+
+async function getContainerOrcaVersion(
+  envName: string,
+  options?: { force?: boolean; fallback?: string | null; signal?: AbortSignal }
+): Promise<string | null> {
+  const now = Date.now()
+  const cached = containerVersionCache.get(envName)
+  if (!options?.force && cached && now - cached.fetchedAt < 30_000) {
+    return cached.version ?? options?.fallback ?? null
+  }
+  const res = await runOrcaCli(['--environment', envName, 'status', '--json'], options?.signal)
+  let version: string | null = null
+  if (res.exitCode === 0) {
+    const parsed = parseJsonSafe<{
+      ok?: boolean
+      result?: { runtime?: { appVersion?: string } }
+    }>(res.stdout)
+    const raw = parsed?.result?.runtime?.appVersion
+    if (typeof raw === 'string') {
+      version = parseVersionText(raw)
+    }
+  }
+  if (!version && options?.fallback) {
+    version = parseVersionText(options.fallback)
+  }
+  containerVersionCache.set(envName, { fetchedAt: now, version })
+  return version
 }
 
 function parseJsonSafe<T>(raw: string): T | null {
@@ -580,6 +633,8 @@ function lastErrorLine(stderr: string): string {
 
 export default function activate(orca: OrcaWorkerApi): void {
   let busy = false
+  hostVersionCache = null
+  containerVersionCache.clear()
 
   async function resolveFocus(signal?: AbortSignal): Promise<FocusResolution> {
     const [rawCtx, list] = await Promise.all([
@@ -686,6 +741,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
+  async function updateVersionPill(
+    envName: string | null,
+    fallbackVersion?: string | null,
+    force = false
+  ): Promise<void> {
+    if (!envName) {
+      await orca.host.call('statusBar.update', { id: VERSION_ITEM_ID, visible: false })
+      return
+    }
+    const [hostVer, containerVer] = await Promise.all([
+      getHostOrcaVersion({ force }),
+      getContainerOrcaVersion(envName, { force, fallback: fallbackVersion })
+    ])
+    if (!containerVer) {
+      await orca.host.call('statusBar.update', { id: VERSION_ITEM_ID, visible: false })
+      return
+    }
+    if (hostVer && containerVer !== hostVer) {
+      await orca.host.call('statusBar.update', {
+        id: VERSION_ITEM_ID,
+        text: `v${containerVer} → ${hostVer}`,
+        icon: 'download',
+        tone: 'warning',
+        tooltip: `In-container Orca server (${envName}) is v${containerVer}, host is v${hostVer} — click to update`,
+        visible: true
+      })
+      return
+    }
+    await orca.host.call('statusBar.update', {
+      id: VERSION_ITEM_ID,
+      text: `v${containerVer}`,
+      icon: 'check',
+      tone: 'neutral',
+      tooltip: `In-container Orca server (${envName}) v${containerVer} is up to date — click to check or reinstall`,
+      visible: true
+    })
+  }
+
   async function refreshStatusBar(): Promise<void> {
     if (busy) return
     try {
@@ -707,24 +800,31 @@ export default function activate(orca: OrcaWorkerApi): void {
           visible: true
         })
         await updateLauncherPill(hostRepoPath)
+        await updateVersionPill(
+          remoteTunnel?.env_name ?? envLabel,
+          remoteTunnel?.server_version ?? null
+        )
         return
       }
 
       if (!focused) {
         await orca.host.call('statusBar.update', { id: STATUS_ITEM_ID, visible: false })
         await orca.host.call('statusBar.update', { id: LAUNCHER_ITEM_ID, visible: false })
+        await orca.host.call('statusBar.update', { id: VERSION_ITEM_ID, visible: false })
         return
       }
 
       if (!hasDevcontainerConfig(focused.path)) {
         await orca.host.call('statusBar.update', { id: STATUS_ITEM_ID, visible: false })
         await orca.host.call('statusBar.update', { id: LAUNCHER_ITEM_ID, visible: false })
+        await orca.host.call('statusBar.update', { id: VERSION_ITEM_ID, visible: false })
         return
       }
 
       const launcher = getLauncherPreference(focused.path)
       await updateLauncherPill(focused.path)
 
+      const activeTunnel = findActiveTunnelForRepo(focused.path)
       const remote = findMatchingRemoteWorkspace(workspaces, focused)
       if (remote) {
         await orca.host.call('statusBar.update', {
@@ -735,10 +835,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           tooltip: 'Switch to devcontainer workspace',
           visible: true
         })
+        await updateVersionPill(
+          activeTunnel?.env_name ?? basename(resolveMainRepoRoot(focused.path)),
+          activeTunnel?.server_version ?? null
+        )
         return
       }
 
-      const activeTunnel = findActiveTunnelForRepo(focused.path)
       if (activeTunnel) {
         const portLabel = activeTunnel.host_port ? ` on 127.0.0.1:${activeTunnel.host_port}` : ''
         await orca.host.call('statusBar.update', {
@@ -749,6 +852,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           tooltip: `Switch to running devcontainer workspace${portLabel} (hides local duplicate from sidebar)`,
           visible: true
         })
+        await updateVersionPill(
+          activeTunnel.env_name ?? basename(resolveMainRepoRoot(focused.path)),
+          activeTunnel.server_version ?? null
+        )
         return
       }
 
@@ -760,6 +867,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         tooltip: `Start via ${launcherDescription(launcher)} and switch to devcontainer workspace`,
         visible: true
       })
+      await updateVersionPill(null)
     } catch (err) {
       orca.log(`refreshStatusBar failed: ${String(err)}`)
     }
@@ -948,6 +1056,106 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     void refreshStatusBar()
     return `Launcher for ${repoName} set to ${next}.`
+  })
+
+  orca.commands.register('idc.upgradeServer', async (_args, context) => {
+    if (busy) {
+      return 'Devcontainer operation already in progress.'
+    }
+
+    const resolution = await resolveFocus(context.signal)
+    const hostRepoPath = resolveHostRepoPath(resolution)
+    if (!hostRepoPath) {
+      await orca.host.call('notifications.show', {
+        title: 'Orca server update',
+        body: 'Could not determine host repository path for this devcontainer.'
+      })
+      return 'Host repository path not found.'
+    }
+
+    if (!resolution.isRemote && !hasDevcontainerConfig(hostRepoPath)) {
+      await orca.host.call('notifications.show', {
+        title: 'No devcontainer found',
+        body: 'No devcontainer.json found for this workspace.'
+      })
+      return 'No devcontainer.json found.'
+    }
+
+    const tunnelBefore = resolution.remoteTunnel ?? findActiveTunnelForRepo(hostRepoPath)
+    const envName = tunnelBefore?.env_name || basename(resolveMainRepoRoot(hostRepoPath))
+
+    const [hostVer, containerVer] = await Promise.all([
+      getHostOrcaVersion({ force: true, signal: context.signal }),
+      getContainerOrcaVersion(envName, {
+        force: true,
+        fallback: tunnelBefore?.server_version ?? null,
+        signal: context.signal
+      })
+    ])
+
+    if (hostVer && containerVer && hostVer === containerVer) {
+      await updateVersionPill(envName, containerVer, false)
+      await orca.host.call('notifications.show', {
+        title: 'Orca server up to date',
+        body: `'${envName}' is already running Orca server v${containerVer} (matches host).`
+      })
+      return `Orca server for ${envName} is already up to date (v${containerVer}).`
+    }
+
+    busy = true
+    try {
+      const targetLabel = hostVer ? `v${hostVer}` : 'latest'
+      await orca.host.call('statusBar.update', {
+        id: VERSION_ITEM_ID,
+        text: `Updating ${targetLabel}...`,
+        icon: 'refresh',
+        tone: 'warning',
+        tooltip: `Upgrading in-container Orca server (${envName}) to ${targetLabel}`,
+        visible: true
+      })
+
+      orca.log(`Upgrading in-container Orca server for ${hostRepoPath} via idc orca --upgrade`)
+      const result = await runIdc(['orca', '--upgrade', hostRepoPath], context.signal)
+      if (result.exitCode !== 0) {
+        const msg = lastErrorLine(result.stderr)
+        orca.log(`idc orca --upgrade failed (${result.exitCode}): ${result.stderr}`)
+        await orca.host.call('notifications.show', {
+          title: 'Failed to update Orca server',
+          body: msg
+        })
+        return `Failed: ${msg}`
+      }
+
+      containerVersionCache.delete(envName)
+      hostVersionCache = null
+
+      const tunnelAfter = findActiveTunnelForRepo(hostRepoPath)
+      const newVer =
+        (await getContainerOrcaVersion(envName, {
+          force: true,
+          fallback: tunnelAfter?.server_version ?? hostVer,
+          signal: context.signal
+        })) ?? hostVer
+
+      if (resolution.isRemote && tunnelAfter?.env_name && tunnelAfter.project_root) {
+        await revealPairedDevcontainerWorkspace(
+          tunnelAfter.env_name,
+          tunnelAfter.project_root,
+          (msg) => orca.log(msg),
+          context.signal
+        )
+      }
+
+      const verText = newVer ? `v${newVer}` : targetLabel
+      await orca.host.call('notifications.show', {
+        title: 'Orca server updated',
+        body: `Updated '${envName}' Orca server to ${verText}.`
+      })
+      return `Updated Orca server for ${envName} to ${verText}.`
+    } finally {
+      busy = false
+      await refreshStatusBar()
+    }
   })
 
   orca.commands.register('idc.rebuildDevcontainer', async (_args, context) => {

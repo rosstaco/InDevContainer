@@ -594,6 +594,38 @@ class TestLauncherPreferenceAndStartup:
             build_no_cache=True,
         )
 
+    def test_upgrade_restarts_running_server_and_skips_container_up_when_running(self, tmp_path):
+        ctx = _make_ctx(tmp_path)
+        code = _make_pairing_code(42111)
+        session = orca.OrcaServerSession(
+            pairing_code=code,
+            container_port=42111,
+            project_root="/workspaces/demo",
+            reused=False,
+        )
+        with (
+            patch("indevcontainer.orca._is_repo_container_running", return_value=True),
+            patch("indevcontainer.orca._ensure_container_up") as m_up,
+            patch("indevcontainer.orca.prepare_container_exec", return_value=ctx),
+            patch("indevcontainer.orca.find_host_orca_cli", return_value="/usr/local/bin/orca"),
+            patch("indevcontainer.orca.get_host_orca_version", return_value="1.4.329"),
+            patch("indevcontainer.orca.get_container_orca_version", return_value="1.4.327"),
+            patch("indevcontainer.orca.ensure_orca_server_installed", return_value="1.4.329"),
+            patch("indevcontainer.orca.stop_tunnel_daemon", return_value=True) as m_stop_tun,
+            patch("indevcontainer.orca.stop_orca_server", return_value=0) as m_stop_srv,
+            patch("indevcontainer.orca._acquire_detached_session", return_value=(session, 42111, 9999)) as m_acq,
+            patch("indevcontainer.orca.ensure_repo_registered"),
+            patch("indevcontainer.orca.pair_host_orca", return_value=True),
+            patch("indevcontainer.orca._maybe_provision_fleet"),
+        ):
+            rc = orca.run_orca(str(tmp_path), upgrade=True)
+
+        assert rc == 0
+        m_up.assert_not_called()
+        m_stop_tun.assert_called_once_with(ctx.container_id)
+        m_stop_srv.assert_called_once_with(ctx)
+        assert m_acq.call_args.kwargs["server_version"] == "1.4.329"
+
 
 class TestTunnelDaemonLifecycle:
     def test_start_and_stop_real_detached_daemon(self, tmp_path):
